@@ -10,6 +10,19 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.1",
+          "protocol": 1,
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/playback-reporting-v1.0.1/playback-reporting-1.0.1.zip",
+          "sha256": "64f21c41edf5e7dd937dde5aeae8f5a77c07e94267f4875867c68578a3e53065",
+          "size": 7124127,
+          "changelog": "- 修复 `/user_usage_stats/*` 的 `days` 口径：Emby 原版窗口是 `start = end_date - days`（含当天共 `days+1` 天），此前少算一天，导致 RT 的周榜 / 月榜窗口偏小、Bot 的日榜 / 周榜 / 月榜漏掉最早一天的数据。\n- `user_activity`、`PlayActivity`、`UserPlaylist`、`HourlyReport`、`BreakdownReport`、`TvShowsReport`、`MoviesReport` 的 `days` 默认值统一为 `0`（当天），与原版一致。\n- 补测试：`days=0/1/6/7` 的窗口边界逐日核对，防止再次偏离 Emby。",
+          "releasedAt": 1796018869
+        },
+        {
           "version": "1.0.0",
           "protocol": 1,
           "platforms": [
