@@ -1,0 +1,5 @@
+dist/
+plugins/插件安装包/
+
+# 本地构建产物
+/playback-reporting

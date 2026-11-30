@@ -1,0 +1,311 @@
+{
+  "id": "playback-reporting",
+  "name": "播放统计",
+  "version": "1.0.0",
+  "protocol": 1,
+  "description": "参照 Emby 原版 Playback Reporting（faush01/playback_reporting）的数据结构、统计口径和 /user_usage_stats/* 接口重写：每次播放写成一条 PlaybackActivity 记录，播放次数按记录条数统计，播放时长按 PlayDuration − PauseDuration 计算；提供每用户每日次数/时长、播放明细、7×24 时段热力图、按类型/客户端/设备的分布、电影与剧集排行，并兼容 PlayActivity、UserPlaylist、HourlyReport、BreakdownReport、TvShowsReport、MoviesReport、user_activity 等接口与 TSV 备份导入导出；支持保留天数、最大记录数、忽略短播放、定时清理与自动备份；电影/剧集海报取自宿主同源图片接口。",
+  "author": "shutu736",
+  "homepage": "https://github.com/shutu777/novaemby-plugins",
+  "page": {
+    "title": "播放统计",
+    "path": "/playback-reporting",
+    "icon": "chart-line"
+  },
+  "entry": {
+    "linux/amd64": "bin/playback-reporting-linux-amd64",
+    "linux/arm64": "bin/playback-reporting-linux-arm64"
+  },
+  "events": [
+    "playback.started",
+    "playback.progress",
+    "playback.paused",
+    "playback.stopped",
+    "user.created",
+    "user.updated",
+    "user.deleted"
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/playback-reporting",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/app.js",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/core.js",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/styles.css",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/bootstrap",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/overview",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/activity",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/users",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/user/{id}",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/items",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/hourly",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/breakdown",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/sessions",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/backups",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/playback-reporting/api/export",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/playback-reporting/api/backup",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/playback-reporting/api/import",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/playback-reporting/api/clear",
+      "auth": "admin"
+    },
+    {
+      "method": "DELETE",
+      "path": "/playback-reporting/api/activity/{rowId}",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/playback-reporting/api/users/{id}/exclude",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/playback-reporting/api/users/{id}/include",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/session_list",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/user_activity",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/user_manage/{Action}/{Id}",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/user_list",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/type_filter_list",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/PlayActivity",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/{UserID}/{Date}/GetItems",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/UserPlaylist",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/HourlyReport",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/{BreakdownType}/BreakdownReport",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/TvShowsReport",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/MoviesReport",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/get_items",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/get_item_stats",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/get_item_path",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/save_backup",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/user_usage_stats/load_backup",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/user_usage_stats/import_backup",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/user_usage_stats/submit_custom_query",
+      "auth": "admin"
+    }
+  ],
+  "config": [
+    {
+      "key": "recordMovies",
+      "type": "bool",
+      "label": "记录电影",
+      "description": "记录电影的播放行为（每次开始播放计一次）。",
+      "default": true
+    },
+    {
+      "key": "recordEpisodes",
+      "type": "bool",
+      "label": "记录剧集",
+      "description": "记录电视剧单集，名称按 Emby 的「剧名 - s01e02 - 集名」格式保存。",
+      "default": true
+    },
+    {
+      "key": "recordOther",
+      "type": "bool",
+      "label": "记录其他类型",
+      "description": "记录音乐、家庭视频、直播等非电影/剧集内容。",
+      "default": true
+    },
+    {
+      "key": "retentionDays",
+      "type": "int",
+      "label": "数据保留天数",
+      "description": "每天自动删除早于该天数的播放记录；0 表示不按时间清理。",
+      "default": 365,
+      "min": 0,
+      "max": 3650
+    },
+    {
+      "key": "maxRows",
+      "type": "int",
+      "label": "最多保留记录数",
+      "description": "超出后优先删除最早的记录，避免数据库无限增长。",
+      "default": 200000,
+      "min": 1000,
+      "max": 500000
+    },
+    {
+      "key": "ignoreShorterThan",
+      "type": "int",
+      "label": "忽略短播放（秒）",
+      "description": "统计报表与图表时忽略净播放时长不超过该秒数的记录（明细仍保留）；0 表示不过滤。对应 Emby 插件的 IgnoreSmallerThan。",
+      "default": 0,
+      "min": 0,
+      "max": 86400
+    }
+  ],
+  "memoryLimitMb": 256,
+  "tasks": [
+    {
+      "key": "Cleanup",
+      "name": "清理过期播放记录",
+      "description": "按保留天数与最大记录数清理 PlaybackActivity，并压缩数据库。",
+      "defaultEnabled": true,
+      "defaultTriggers": [
+        {
+          "type": "daily",
+          "time": "04:20"
+        }
+      ]
+    },
+    {
+      "key": "Backup",
+      "name": "备份播放统计数据库",
+      "description": "导出与 Emby Playback Reporting 兼容的 TSV 备份到插件数据目录的 backups/ 下，保留最近 20 份。",
+      "defaultEnabled": true,
+      "defaultTriggers": [
+        {
+          "type": "daily",
+          "time": "03:40"
+        }
+      ]
+    }
+  ]
+}
