@@ -62,7 +62,7 @@ func (a *application) embyPlayActivity(h *sdk.Host, r *sdk.Request) *sdk.Respons
 	if err != nil {
 		return badRequest(err)
 	}
-	days := queryDays(r.Query, 0)
+	days := embyDays(queryDays(r.Query, 0))
 	usage, days, err := a.store.UsageForDays(days, end, splitList(r.Query.Get("filter")), r.Query.Get("data_type"), a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
@@ -152,7 +152,7 @@ func (a *application) embyUserPlaylist(h *sdk.Host, r *sdk.Request) *sdk.Respons
 		return badRequest(err)
 	}
 	aggregate := r.Query.Get("aggregate_data") == "true" || r.Query.Get("aggregate_data") == "1"
-	rows, err := a.store.UserPlaylist(queryDays(r.Query, 7), end, r.Query.Get("user_id"), r.Query.Get("filter_name"), aggregate, a.minSeconds())
+	rows, err := a.store.UserPlaylist(embyDays(queryDays(r.Query, 0)), end, r.Query.Get("user_id"), r.Query.Get("filter_name"), aggregate, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -175,7 +175,7 @@ func (a *application) embyHourly(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	if err != nil {
 		return badRequest(err)
 	}
-	report, err := a.store.HourlyUsage(r.Query.Get("user_id"), queryDays(r.Query, 7), end, splitList(r.Query.Get("filter")), a.minSeconds())
+	report, err := a.store.HourlyUsage(r.Query.Get("user_id"), embyDays(queryDays(r.Query, 0)), end, splitList(r.Query.Get("filter")), a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -197,7 +197,7 @@ func (a *application) embyBreakdown(h *sdk.Host, r *sdk.Request) *sdk.Response {
 		return badRequest(err)
 	}
 	kind := param(r, "BreakdownType")
-	rows, err := a.store.Breakdown(kind, r.Query.Get("user_id"), queryDays(r.Query, 7), end, a.minSeconds())
+	rows, err := a.store.Breakdown(kind, r.Query.Get("user_id"), embyDays(queryDays(r.Query, 0)), end, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -220,7 +220,7 @@ func (a *application) titleReport(r *sdk.Request, itemType string) *sdk.Response
 	if err != nil {
 		return badRequest(err)
 	}
-	rows, err := a.store.TitleReport(itemType, r.Query.Get("user_id"), queryDays(r.Query, 7), end, a.minSeconds())
+	rows, err := a.store.TitleReport(itemType, r.Query.Get("user_id"), embyDays(queryDays(r.Query, 0)), end, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -235,7 +235,7 @@ func (a *application) embyUserActivity(h *sdk.Host, r *sdk.Request) *sdk.Respons
 	if err != nil {
 		return badRequest(err)
 	}
-	rows, err := a.store.UserReport(queryDays(r.Query, 7), end)
+	rows, err := a.store.UserReport(embyDays(queryDays(r.Query, 0)), end)
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}

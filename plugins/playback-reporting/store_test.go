@@ -285,3 +285,37 @@ func TestCleanup(t *testing.T) {
 		t.Fatalf("rows = %#v", rows)
 	}
 }
+
+// Emby 原版 Playback Reporting 的窗口是 start = end_date - days，含当天共 days+1 天。
+// RT 的日榜（days=0）/周榜（days=6）/月榜（days=29）与 EmbyBot 依赖这个口径。
+func TestEmbyLookbackWindowMatchesPlaybackReporting(t *testing.T) {
+	s, zone := testStore(t)
+	addActivity(t, s, zone, "2026-11-29 10:00:00", "u1", "Movie A", "Movie", 600, 0)
+	addActivity(t, s, zone, "2026-11-28 10:00:00", "u1", "Movie B", "Movie", 600, 0)
+	addActivity(t, s, zone, "2026-11-23 10:00:00", "u1", "Movie C", "Movie", 600, 0)
+	addActivity(t, s, zone, "2026-11-22 10:00:00", "u1", "Movie D", "Movie", 600, 0)
+
+	end := time.Date(2026, 11, 29, 15, 0, 0, 0, zone)
+	cases := []struct {
+		embyDays int
+		want     int64
+	}{
+		{0, 1}, // 当天：11-29
+		{1, 2}, // 11-28 ~ 11-29
+		{6, 3}, // 11-23 ~ 11-29（周榜窗口 7 天）
+		{7, 4}, // 11-22 ~ 11-29
+	}
+	for _, tc := range cases {
+		rows, err := s.UserReport(embyDays(tc.embyDays), end)
+		if err != nil {
+			t.Fatalf("UserReport(days=%d): %v", tc.embyDays, err)
+		}
+		var got int64
+		for _, row := range rows {
+			got += row.TotalCount
+		}
+		if got != tc.want {
+			t.Fatalf("days=%d 窗口命中 %d 条，期望 %d 条", tc.embyDays, got, tc.want)
+		}
+	}
+}

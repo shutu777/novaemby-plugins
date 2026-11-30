@@ -153,6 +153,19 @@ func queryDays(q url.Values, fallback int) int {
 	return n
 }
 
+// embyDays 把 Emby 接口的 days 参数换算成本插件报表窗口的天数。
+//
+// Emby 原版 Playback Reporting 的报表窗口是 start = end_date - days 天，
+// 也就是「含 end_date 当天、共 days+1 天」：days=0 为当天，days=6 为 7 天，
+// days=29 为 30 天。插件的报表函数按「窗口天数」组织，所以在这里 +1，
+// 保证与 Emby 返回的数据范围完全一致（RT / EmbyBot 的日榜、周榜、月榜都依赖这一点）。
+func embyDays(days int) int {
+	if days < 0 {
+		return 1
+	}
+	return days + 1
+}
+
 func (a *application) endDate(q url.Values) (time.Time, error) {
 	raw := first(q.Get("end_date"), q.Get("endDate"))
 	if raw == "" {
