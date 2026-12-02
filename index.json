@@ -10,6 +10,19 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.2",
+          "protocol": 1,
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/playback-reporting-v1.0.2/playback-reporting-1.0.2.zip",
+          "sha256": "eda507e3747c8dedaee8471c301d143cd62317dc98931f5caec7c63cddf061a0",
+          "size": 7127818,
+          "changelog": "- 播放明细、最近播放、内容页里的剧集名不再直接显示 `剧名 - s01e02 - 集名`：拆成「剧名 + 第 1 季 第 2 集徽章」，集名单独一行小字（明细表），海报格与最近播放条显示「第1季第2集 · 次数 / 时长」。\n- 存库格式不变：`PlaybackActivity.ItemName` 仍是 Emby 的 `剧名 - s01e02 - 集名`，导出 TSV、`/user_usage_stats/*` 兼容接口与剧集聚合逻辑都不受影响。\n- 解析失败（名称里没有 `sNNNeNNN`）时按原名显示，不会吞掉内容。\n- 窄屏下季集徽章缩小，避免挤掉剧名。",
+          "releasedAt": 1796176731
+        },
+        {
           "version": "1.0.1",
           "protocol": 1,
           "platforms": [
