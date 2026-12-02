@@ -121,7 +121,9 @@ func (a *application) embyGetItemsForDay(h *sdk.Host, r *sdk.Request) *sdk.Respo
 	if filter == "" {
 		filter = r.Query.Get("filter")
 	}
-	items, err := a.store.UsageForUser(date, userID, splitList(filter), a.minSeconds())
+	// 外部脚本可能用宿主对外 ID 查询；换成插件事件里的账号主键再查库。
+	match := a.resolveUserID(h, userID)
+	items, err := a.store.UsageForUser(date, match, splitList(filter), a.minSeconds())
 	if err != nil {
 		return badRequest(err)
 	}
@@ -140,7 +142,7 @@ func (a *application) embyGetItemsForDay(h *sdk.Host, r *sdk.Request) *sdk.Respo
 			"RemoteAddress": it.RemoteAddress,
 		})
 	}
-	user := map[string]any{"has_image": false, "user_name": a.userName(userID), "user_id": userID, "activity": activity}
+	user := map[string]any{"has_image": false, "user_name": a.userName(match), "user_id": userID, "activity": activity}
 	return sdk.JSON(http.StatusOK, user)
 }
 
@@ -152,7 +154,11 @@ func (a *application) embyUserPlaylist(h *sdk.Host, r *sdk.Request) *sdk.Respons
 		return badRequest(err)
 	}
 	aggregate := r.Query.Get("aggregate_data") == "true" || r.Query.Get("aggregate_data") == "1"
-	rows, err := a.store.UserPlaylist(embyDays(queryDays(r.Query, 0)), end, r.Query.Get("user_id"), r.Query.Get("filter_name"), aggregate, a.minSeconds())
+	userID := r.Query.Get("user_id")
+	if strings.TrimSpace(userID) != "" {
+		userID = a.resolveUserID(h, userID)
+	}
+	rows, err := a.store.UserPlaylist(embyDays(queryDays(r.Query, 0)), end, userID, r.Query.Get("filter_name"), aggregate, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -267,6 +273,9 @@ func (a *application) embyTypeFilter(h *sdk.Host, r *sdk.Request) *sdk.Response 
 func (a *application) embyUserManage(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	action := strings.ToLower(param(r, "Action"))
 	id := param(r, "Id")
+	if id != "" {
+		id = a.resolveUserID(h, id)
+	}
 	switch action {
 	case "add":
 		if id == "" {

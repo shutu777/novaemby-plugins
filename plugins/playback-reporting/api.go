@@ -69,6 +69,7 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"GET /playback-reporting/api/overview":  a.ready(a.overviewAPI),
 		"GET /playback-reporting/api/activity":  a.ready(a.activityAPI),
 		"GET /playback-reporting/api/users":     a.ready(a.usersAPI),
+		"GET /playback-reporting/api/user-ids":  a.ready(a.userIDsAPI),
 		"GET /playback-reporting/api/user/{id}": a.ready(a.userAPI),
 		"GET /playback-reporting/api/items":     a.ready(a.itemsAPI),
 		"GET /playback-reporting/api/hourly":    a.ready(a.hourlyAPI),

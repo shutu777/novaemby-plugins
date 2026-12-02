@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"github.com/jenley/novaemby-plugins/sdk"
 )
@@ -16,6 +17,13 @@ type application struct {
 	server    string
 	version   string
 	backupDir string
+
+	// 用户 ID 解析缓存：外部对外的 Emby User.Id 与 nova 账号主键可能不同，
+	// 见 resolve.go。
+	userMu   sync.Mutex
+	users    userCache
+	hostKey  string
+	hostBase string
 }
 
 func validateConfig(c sdk.Config) error {
@@ -58,6 +66,7 @@ func main() {
 			}
 			a.host = h
 			a.clk = newClock(h.TimeZone())
+			a.setHostAccess(h.Config())
 			a.server = h.Server().Name
 			a.version = h.Version()
 			a.backupDir = filepath.Join(h.DataDir(), "backups")
@@ -82,6 +91,7 @@ func main() {
 			if err := validateConfig(c); err != nil {
 				return err
 			}
+			a.setHostAccess(c)
 			if a.engine != nil {
 				a.engine.setConfig(c)
 			}

@@ -49,6 +49,17 @@ func (a *application) bootstrap(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	})
 }
 
+// userIDsAPI 给管理员看的用户 ID 对照：插件库里的账号主键 vs 宿主对外 ID。
+// 两边不一致时，外部脚本用宿主 ID 查 /user_usage_stats/* 会查不到数据，
+// 在插件设置里填管理员 API 密钥后插件会自动映射（见 resolve.go）。
+func (a *application) userIDsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	report := a.userIDReport(h)
+	if aliases, err := a.store.Aliases(); err == nil {
+		report["aliases"] = aliases
+	}
+	return sdk.JSON(http.StatusOK, report)
+}
+
 func (a *application) overviewAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	end, err := a.endDate(r.Query)
 	if err != nil {

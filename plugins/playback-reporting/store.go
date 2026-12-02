@@ -94,6 +94,12 @@ func (s *Store) migrate() error {
 			Deleted INTEGER NOT NULL DEFAULT 0,
 			UpdatedAt TEXT
 		)`,
+		`CREATE TABLE IF NOT EXISTS UserAlias (
+			ExternalId TEXT PRIMARY KEY,
+			UserId TEXT NOT NULL,
+			UpdatedAt TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS UserAlias_UserId ON UserAlias(UserId)`,
 		`CREATE TABLE IF NOT EXISTS Meta (Key TEXT PRIMARY KEY, Value TEXT)`,
 		`CREATE TABLE IF NOT EXISTS ItemSeries (ItemId TEXT PRIMARY KEY, SeriesId TEXT NOT NULL)`,
 	}
@@ -269,6 +275,100 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// HasUser 判断某个 UserId 是否已经在用户目录里。
+func (s *Store) HasUser(id string) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM Users WHERE UserId = ? LIMIT 1`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// FindUserIDByName 按用户名（忽略大小写与首尾空白）找账号主键；重名时视为找不到。
+func (s *Store) FindUserIDByName(name string) (string, bool, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return "", false, nil
+	}
+	rows, err := s.db.Query(`SELECT UserId FROM Users WHERE LOWER(TRIM(COALESCE(UserName,''))) = ? AND COALESCE(Deleted,0) = 0 LIMIT 2`, name)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", false, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	if len(ids) != 1 {
+		return "", false, nil
+	}
+	return ids[0], true, nil
+}
+
+// AliasUser 记录外部 ID → 账号主键的映射（宿主对外 ID 与插件事件里的主键不一致时使用）。
+func (s *Store) AliasUser(external, userID string) error {
+	external = strings.TrimSpace(external)
+	userID = strings.TrimSpace(userID)
+	if external == "" || userID == "" || external == userID {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(`INSERT INTO UserAlias (ExternalId, UserId, UpdatedAt) VALUES (?,?,?)
+		ON CONFLICT(ExternalId) DO UPDATE SET UserId = excluded.UserId, UpdatedAt = excluded.UpdatedAt`,
+		external, userID, s.stamp(time.Now()))
+	return err
+}
+
+// LookupAlias 查外部 ID 的映射。
+func (s *Store) LookupAlias(external string) (string, bool, error) {
+	external = strings.TrimSpace(external)
+	if external == "" {
+		return "", false, nil
+	}
+	var uid string
+	err := s.db.QueryRow(`SELECT UserId FROM UserAlias WHERE ExternalId = ? LIMIT 1`, external).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return uid, true, nil
+}
+
+// Aliases 返回已有的 ID 映射，按外部 ID 排序。
+func (s *Store) Aliases() ([]map[string]string, error) {
+	rows, err := s.db.Query(`SELECT ExternalId, UserId FROM UserAlias ORDER BY ExternalId`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]string{}
+	for rows.Next() {
+		var external, uid string
+		if err := rows.Scan(&external, &uid); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]string{"externalId": external, "userId": uid})
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Users() ([]directoryUser, error) {

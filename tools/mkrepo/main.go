@@ -12,6 +12,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -229,8 +230,9 @@ func parseManifest(b []byte) (*manifest, error) {
 func cmdInfo(args []string) error {
 	fsx := flag.NewFlagSet("info", flag.ExitOnError)
 	dir := fsx.String("plugin", "", "插件目录")
+	skin := fsx.String("skin", "", "皮肤目录")
 	fsx.Parse(args)
-	m, _, err := readManifest(*dir)
+	m, _, err := readSourceManifest(*dir, *skin)
 	if err != nil {
 		return err
 	}
@@ -241,13 +243,14 @@ func cmdInfo(args []string) error {
 func cmdCheck(args []string) error {
 	fsx := flag.NewFlagSet("check", flag.ExitOnError)
 	dir := fsx.String("plugin", "", "插件目录")
+	skin := fsx.String("skin", "", "皮肤目录")
 	fsx.Parse(args)
-	m, _, err := readManifest(*dir)
+	m, _, err := readSourceManifest(*dir, *skin)
 	if err != nil {
 		return err
 	}
-	if base := filepath.Base(filepath.Clean(*dir)); base != m.ID {
-		return fmt.Errorf("插件目录名（%s）应与 id（%s）相同", base, m.ID)
+	if base := filepath.Base(filepath.Clean(cmp.Or(*dir, *skin))); base != m.ID {
+		return fmt.Errorf("目录名（%s）应与 id（%s）相同", base, m.ID)
 	}
 	fmt.Printf("%s %s：manifest 正确\n", m.ID, m.Version)
 	return nil
@@ -258,9 +261,10 @@ func cmdCheck(args []string) error {
 func cmdBuild(args []string) error {
 	fsx := flag.NewFlagSet("build", flag.ExitOnError)
 	dir := fsx.String("plugin", "", "插件目录")
+	skin := fsx.String("skin", "", "皮肤目录")
 	out := fsx.String("out", "dist", "输出目录")
 	fsx.Parse(args)
-	m, mb, err := readManifest(*dir)
+	m, mb, err := readSourceManifest(*dir, *skin)
 	if err != nil {
 		return err
 	}
@@ -288,14 +292,18 @@ func cmdBuild(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "已编译 %s\n", plat)
 	}
-	// 插件目录下的 assets/ 原样放进包里（图片、模板等）
-	assets := filepath.Join(*dir, "assets")
-	if st, err := os.Stat(assets); err == nil && st.IsDir() {
-		if err := copyDir(assets, filepath.Join(work, "assets")); err != nil {
-			return err
+	manifestName := "manifest.json"
+	if *skin != "" {
+		manifestName = "skin.json"
+	} else {
+		assets := filepath.Join(*dir, "assets")
+		if st, err := os.Stat(assets); err == nil && st.IsDir() {
+			if err := copyDir(assets, filepath.Join(work, "assets")); err != nil {
+				return err
+			}
 		}
 	}
-	if err := os.WriteFile(filepath.Join(work, "manifest.json"), mb, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, manifestName), mb, 0o644); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
@@ -396,6 +404,7 @@ type index struct {
 	FormatVersion int          `json:"formatVersion"`
 	Name          string       `json:"name"`
 	Plugins       []indexEntry `json:"plugins"`
+	Skins         []indexEntry `json:"skins,omitempty"`
 }
 
 type indexEntry struct {
@@ -449,6 +458,7 @@ func loadIndex(p string) (*index, error) {
 
 func saveIndex(p string, idx *index) error {
 	sort.Slice(idx.Plugins, func(i, j int) bool { return idx.Plugins[i].ID < idx.Plugins[j].ID })
+	sort.Slice(idx.Skins, func(i, j int) bool { return idx.Skins[i].ID < idx.Skins[j].ID })
 	b, err := json.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return err
@@ -461,12 +471,13 @@ func cmdHas(args []string) error {
 	p := fsx.String("index", "index.json", "仓库清单")
 	id := fsx.String("id", "", "插件 ID")
 	ver := fsx.String("version", "", "版本")
+	skin := fsx.Bool("skin", false, "查找皮肤")
 	fsx.Parse(args)
 	idx, err := loadIndex(*p)
 	if err != nil {
 		return err
 	}
-	for _, e := range idx.Plugins {
+	for _, e := range *indexEntries(idx, *skin) {
 		if e.ID != *id {
 			continue
 		}
@@ -485,11 +496,12 @@ func cmdAdd(args []string) error {
 	zipPath := fsx.String("zip", "", "插件包")
 	url := fsx.String("url", "", "插件包的下载地址（绝对地址，或相对清单的路径）")
 	changelog := fsx.String("changelog", "", "更新说明")
+	skin := fsx.Bool("skin", false, "添加皮肤")
 	fsx.Parse(args)
 	if *zipPath == "" || *url == "" {
 		return errors.New("需要 -zip 和 -url")
 	}
-	m, err := zipManifest(*zipPath)
+	m, err := zipManifest(*zipPath, *skin)
 	if err != nil {
 		return err
 	}
@@ -508,9 +520,10 @@ func cmdAdd(args []string) error {
 	sort.Strings(plats)
 	v := indexVersion{Version: m.Version, Protocol: m.Protocol, MinServerVersion: m.MinServerVersion, Platforms: plats, URL: *url,
 		SHA256: sum, Size: size, Changelog: strings.TrimSpace(*changelog), ReleasedAt: time.Now().Unix()}
+	entries := indexEntries(idx, *skin)
 	found := false
-	for i := range idx.Plugins {
-		e := &idx.Plugins[i]
+	for i := range *entries {
+		e := &(*entries)[i]
 		if e.ID != m.ID {
 			continue
 		}
@@ -528,7 +541,7 @@ func cmdAdd(args []string) error {
 		sort.Slice(e.Versions, func(a, b int) bool { return compareVersions(e.Versions[a].Version, e.Versions[b].Version) > 0 })
 	}
 	if !found {
-		idx.Plugins = append(idx.Plugins, indexEntry{ID: m.ID, Name: m.Name, Description: m.Description, Author: m.Author,
+		*entries = append(*entries, indexEntry{ID: m.ID, Name: m.Name, Description: m.Description, Author: m.Author,
 			Homepage: m.Homepage, Versions: []indexVersion{v}})
 	}
 	if err := saveIndex(*p, idx); err != nil {
@@ -538,12 +551,22 @@ func cmdAdd(args []string) error {
 	return nil
 }
 
-func zipManifest(p string) (*manifest, error) {
+func indexEntries(idx *index, skin bool) *[]indexEntry {
+	if skin {
+		return &idx.Skins
+	}
+	return &idx.Plugins
+}
+
+func zipManifest(p string, skin bool) (*manifest, error) {
 	zr, err := zip.OpenReader(p)
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
+	if skin {
+		return zipSkinManifest(zr.File)
+	}
 	for _, f := range zr.File {
 		if f.Name == "manifest.json" {
 			rc, err := f.Open()

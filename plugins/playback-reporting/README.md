@@ -4,7 +4,7 @@ NovaEmby 插件，按 **Emby「Playback Reporting」** 的数据模型与统计�
 播放次数按行数统计，播放时长按 `PlayDuration − PauseDuration`（净观看秒数）统计。
 
 - 插件 ID：`playback-reporting`（页面路由 `/playback-reporting`）
-- 版本：1.0.0，协议 1，平台 linux/amd64、linux/arm64
+- 版本：1.0.3，协议 1（`minServerVersion` 0.17.7），平台 linux/amd64、linux/arm64
 - 作者：shutu736
 
 ## 安装
@@ -67,6 +67,8 @@ NovaEmby 插件，按 **Emby「Playback Reporting」** 的数据模型与统计�
 | `retentionDays` | 365 | 保留天数，0 = 不按时间清理 |
 | `maxRows` | 200000 | 最大记录数，超出删除最早的记录 |
 | `ignoreShorterThan` | 0 | 报表忽略净时长不超过该秒数的记录（Emby `IgnoreSmallerThan`） |
+| `serverApiKey` | 空 | 宿主管理员 API 密钥（可选）。只用于把外部传入的 Emby `User.Id` 反查成账号主键，见下节 |
+| `serverUrl` | 空 | 回环访问宿主用的地址，默认 `http://127.0.0.1:8096`；宿主换过 Emby 端口时改这里 |
 
 计划任务：**清理过期播放记录**（默认每天 04:20）、**备份播放统计数据库**（默认每天 03:40，TSV 保存到插件
 数据目录 `backups/`，保留最近 20 份）。
@@ -109,6 +111,7 @@ NovaEmby 插件，按 **Emby「Playback Reporting」** 的数据模型与统计�
 | GET | `/playback-reporting/api/overview` | `days`、`end_date`、`user`；KPI、每日序列、类型/客户端/设备、排行、最近播放、峰值 |
 | GET | `/playback-reporting/api/activity` | `page`、`size`、`user`、`type`、`q`、`from`、`to`、`sort` |
 | GET | `/playback-reporting/api/users` | 用户维度汇总 |
+| GET | `/playback-reporting/api/user-ids` | 用户 ID 对照：插件库的账号主键 vs 宿主对外 `User.Id`，以及已有的别名映射 |
 | GET | `/playback-reporting/api/user/{id}` | 用户详情 |
 | GET | `/playback-reporting/api/items` | `type`、`q`、`user`、`days`；条目聚合 + 剧集聚合 |
 | GET | `/playback-reporting/api/hourly` | 7×24 网格与峰值 |
@@ -123,6 +126,30 @@ NovaEmby 插件，按 **Emby「Playback Reporting」** 的数据模型与统计�
 | POST | `/playback-reporting/api/users/{id}/exclude` · `/include` | 排除 / 恢复统计 |
 
 所有路由 `auth: admin`，代码再次校验 `r.User.IsAdmin`。
+
+## 用户 ID 与外部接口
+
+NovaEmby 给插件的事件里，`Session.UserID` / `UserID` 是**账号主键**；而宿主对外 Emby API 的 `User.Id`
+有可能是**另一个 ID**（插件开发教程 v1.8 第 6 节）。外部脚本（例如 RT 的观影榜单）通常先调 `/Users`
+拿对外 ID，再用它调 `/user_usage_stats/{UserID}/{Date}/GetItems`，两边不一致时就会查不到数据。
+
+插件按下面的顺序解析请求里的用户 ID，全部不命中时按原值处理（行为与旧版一致）：
+
+1. 本地 `Users.UserId` 直接命中；
+2. `UserAlias` 表里已有的映射（外部 ID → 账号主键，落库后重启仍有效）；
+3. 传入值其实是某个用户名（忽略大小写与首尾空白，重名不映射）；
+4. 配置了 `serverApiKey` 时回环请求宿主 `/Users`（失败回退 `/emby/Users`），把对外 ID 换成用户名，
+   再映射回账号主键，并写进 `UserAlias`；宿主用户表缓存 5 分钟。
+
+先确认到底需不需要映射：
+
+```bash
+KEY=<管理员 API 密钥>
+curl -s -H "X-Emby-Token: $KEY"   http://HOST:8098/playback-reporting/api/user-ids | python3 -m json.tool
+```
+
+`match: true` 表示宿主对外 ID 与插件账号主键一致，不用做任何事；`match: false` 时把 `serverApiKey`
+填上，插件会对后续请求自动映射（日志里有「用户 ID 已映射到账号主键」）。
 
 ## 数据与边界
 
