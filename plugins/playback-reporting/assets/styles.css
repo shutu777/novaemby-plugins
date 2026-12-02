@@ -757,3 +757,21 @@ tr.is-muted { opacity: 0.6; }
   color: var(--teal);
   font-weight: 560;
 }
+
+/* ───── 剧集名展示：剧名 + 第 1 季 第 2 集 + 集名 ─────
+   存库仍然是 Emby 的「剧名 - s01e02 - 集名」，这里只负责把它拆开排得好看。 */
+
+.title-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; }
+.title-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.title-main strong { font-weight: 560; min-width: 0; }
+.title-sub {
+  font-size: 10.5px; color: var(--faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.se-chip { flex: none; font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
+.se-inline { color: var(--teal); font-weight: 560; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 720px) {
+  .title-main { gap: 6px; }
+  .se-chip { font-size: 9.5px; padding: 1px 6px; }
+}

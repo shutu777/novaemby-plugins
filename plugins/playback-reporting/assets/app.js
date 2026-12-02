@@ -198,22 +198,76 @@
     </article>`;
   }
 
+  // ───── 剧集名展示 ─────
+
+  // 存库的剧集名是 Emby 的风格「剧名 - s01e02 - 集名」（导出与兼容接口都靠它），
+  // 页面上拆成「剧名 + 第 1 季 第 2 集 + 集名」，比 s01e02 好读。解析失败时原样显示。
+  const EPISODE_RE = /^(.+?)\s*-\s*[sS](\d{1,2})[eE](\d{1,3})\s*(?:-\s*(.*))?$/;
+
+  function splitItemName(name) {
+    const raw = String(name == null ? "" : name);
+    const m = EPISODE_RE.exec(raw);
+    if (!m) return { raw: raw, series: raw, season: 0, episode: 0, episodeName: "", isEpisode: false };
+    return {
+      raw: raw,
+      series: m[1].trim(),
+      season: Number(m[2]),
+      episode: Number(m[3]),
+      episodeName: (m[4] || "").trim(),
+      isEpisode: true,
+    };
+  }
+
+  // 海报兜底文字、title 提示只显示剧名，避免被截成「怪奇物语 - s」。
+  function displayTitle(name) {
+    const info = splitItemName(name);
+    return info.isEpisode ? info.series : info.raw;
+  }
+
+  function seasonLabel(season, episode) {
+    return season > 0 ? `第 ${season} 季 第 ${episode} 集` : `第 ${episode} 集`;
+  }
+
+  function seasonCompact(season, episode) {
+    return season > 0 ? `第${season}季第${episode}集` : `第${episode}集`;
+  }
+
+  // 明细里的「内容」列：剧集两行显示（剧名 + 季集徽章，第二行集名）。
+  function contentCell(row) {
+    const info = splitItemName(row.itemName);
+    if (!info.isEpisode) {
+      return `<strong class="ellipsis" title="${C.esc(info.raw)}">${C.esc(info.raw || "未知内容")}</strong>`;
+    }
+    const sub = info.episodeName && info.episodeName !== info.series ? `<small class="title-sub">${C.esc(info.episodeName)}</small>` : "";
+    return `<span class="title-cell">
+      <span class="title-main"><strong class="ellipsis" title="${C.esc(info.raw)}">${C.esc(info.series)}</strong>
+        <span class="chip tone-teal se-chip">${C.esc(seasonLabel(info.season, info.episode))}</span></span>
+      ${sub}
+    </span>`;
+  }
+
   // ───── 总览 ─────
 
   function posterTile(item) {
-    const poster = C.posterArt(item.posterId || item.itemId, { title: item.itemName, badge: C.typeLabel(item.itemType) });
-    return `<button type="button" class="poster-tile" data-goto-item="${C.esc(item.itemName)}">
+    const info = splitItemName(item.itemName);
+    const title = info.isEpisode ? info.series : info.raw;
+    const poster = C.posterArt(item.posterId || item.itemId, { title: title || info.raw, badge: C.typeLabel(item.itemType) });
+    const se = info.isEpisode ? `${seasonCompact(info.season, info.episode)} · ` : "";
+    return `<button type="button" class="poster-tile" data-goto-item="${C.esc(info.raw)}" title="${C.esc(info.raw)}">
       ${poster}
-      <span class="poster-tile-name">${C.esc(item.itemName || "未知内容")}</span>
-      <span class="poster-tile-meta">${C.formatCount(item.plays)} 次 · ${C.formatDuration(item.seconds)}</span>
+      <span class="poster-tile-name">${C.esc(title || "未知内容")}</span>
+      <span class="poster-tile-meta">${C.esc(se)}${C.formatCount(item.plays)} 次 · ${C.formatDuration(item.seconds)}</span>
     </button>`;
   }
 
   function posterCard(record) {
-    return `<button type="button" class="poster-card" data-goto-item="${C.esc(record.itemName)}">
-      ${C.posterArt(record.posterId || record.itemId, { title: record.itemName, badge: C.typeLabel(record.itemType) })}
-      <span class="poster-card-name">${C.esc(record.itemName || "未知内容")}</span>
-      <span class="poster-card-meta">${C.esc(record.userName || "未知用户")} · ${C.formatDuration(record.seconds)}</span>
+    const info = splitItemName(record.itemName);
+    const title = info.isEpisode ? info.series : info.raw;
+    const se = info.isEpisode ? `<span class="se-inline">${C.esc(seasonCompact(info.season, info.episode))}</span> · ` : "";
+    return `<button type="button" class="poster-card" data-goto-item="${C.esc(info.raw)}" title="${C.esc(info.raw)}">
+      ${C.posterArt(record.posterId || record.itemId, { title: title || info.raw, badge: C.typeLabel(record.itemType) })}
+      <span class="poster-card-name">${C.esc(title || "未知内容")}</span>
+      <span class="poster-card-meta">${se}${C.esc(record.userName || "未知用户")} · ${C.formatDuration(record.seconds)}</span>
       <span class="poster-card-time">${C.formatStamp(record.date, { short: true })}</span>
     </button>`;
   }
@@ -481,10 +535,10 @@
       <thead><tr><th class="poster-col"><span class="sr-only">海报</span></th><th>时间</th>${o.compact ? "" : "<th>用户</th>"}<th>内容</th><th>类型</th><th>客户端 / 设备</th><th class="num">净时长</th>${o.compact ? "" : "<th class=\"num\">暂停</th><th class=\"actions\">操作</th>"}</tr></thead>
       <tbody>${rows.map((r) => `
         <tr>
-          <td class="poster-cell">${C.posterArt(r.posterId || r.itemId, { title: r.itemName, size: "xs" })}</td>
+          <td class="poster-cell">${C.posterArt(r.posterId || r.itemId, { title: displayTitle(r.itemName), size: "xs" })}</td>
           <td class="muted nowrap">${C.formatStamp(r.date)}</td>
           ${o.compact ? "" : `<td>${C.esc(r.userName || "未知用户")}</td>`}
-          <td><strong class="ellipsis" title="${C.esc(r.itemName)}">${C.esc(r.itemName || "未知内容")}</strong></td>
+          <td>${contentCell(r)}</td>
           <td><span class="chip tone-${C.typeTone(r.itemType)}">${C.esc(C.typeLabel(r.itemType))}</span></td>
           <td class="muted ellipsis">${C.esc([r.clientName, r.deviceName].filter(Boolean).join(" · ") || "—")}</td>
           <td class="num">${C.formatDuration(r.seconds)}</td>

@@ -26,7 +26,7 @@ NovaEmby 插件，按 **Emby「Playback Reporting」** 的数据模型与统计�
 | 列 | 含义 |
 |---|---|
 | `DateCreated` | 播放开始时间（宿主时区的墙钟时间，`YYYY-MM-DD HH:MM:SS`） |
-| `UserId` / `ItemId` / `ItemType` / `ItemName` | 用户与媒体标识；剧集名称为 `剧名 - s01e02 - 集名` |
+| `UserId` / `ItemId` / `ItemType` / `ItemName` | 用户与媒体标识；剧集名称按 Emby 的 `剧名 - s01e02 - 集名` 存库，页面展示为「剧名 + 第 1 季 第 2 集」 |
 | `PlaybackMethod` / `ClientName` / `DeviceName` | 播放方式、客户端、设备 |
 | `PlayDuration` | 从开始到当前事件的墙钟秒数（包含暂停） |
 | `PauseDuration` | 累计暂停秒数 |
