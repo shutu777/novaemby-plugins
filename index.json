@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.3",
+          "protocol": 1,
+          "minServerVersion": "0.17.7",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/playback-reporting-v1.0.3/playback-reporting-1.0.3.zip",
+          "sha256": "902b1ddd2b82dec388afddab08e1e5676d1d5f334682bae5d003a4bd9b7f43b1",
+          "size": 8774677,
+          "changelog": "🩺 修复：外部接口（RT 榜单等）用宿主对外 Emby `User.Id` 查 `/user_usage_stats/*` 可能查不到数据的隐患——插件自动把对外 ID 映射到账号主键，历史记录不用重导\n🔐 新增可选配置「宿主管理员 API 密钥」「宿主地址」：填了才回环反查宿主 `/Users`，留空行为与旧版一致\n🔍 新增 `GET /playback-reporting/api/user-ids`：一眼看出插件账号主键与宿主对外 ID 是否一致\n🏷️ manifest 补 `minServerVersion: 0.17.7`，避免装在读不到播放/用户事件的旧宿主上\n📚 同步官方插件开发教程 v1.8 与 `tools/mkrepo`（支持皮肤检查与打包）",
+          "releasedAt": 1796182382
+        },
+        {
           "version": "1.0.2",
           "protocol": 1,
           "platforms": [
