@@ -5,7 +5,7 @@ NovaEmby 插件，按 **Emby「Playback Reporting」** 的数据模型与统计�
 
 - 插件 ID：`playback-reporting`（页面路由 `/playback-reporting`）
 - 版本：1.0.3，协议 1（`minServerVersion` 0.17.7），平台 linux/amd64、linux/arm64
-- 作者：shutu736
+- 作者：殊途
 
 ## 安装
 

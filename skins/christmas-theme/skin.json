@@ -1,0 +1,88 @@
+{
+  "id": "christmas-theme",
+  "name": "圣诞主题",
+  "version": "1.0.0",
+  "protocol": 2,
+  "description": "日间暖雪绯红与冬夜松绿金双配色（默认日间暖雪，支持账号级明暗切换），搭配 4K 红绿金松枝挂饰长卷、头像圣诞帽、宽幅焦点雪橇与飘雪动效、铃铛栏目图标、冬青媒体库角标、三色圣诞统计卡及冬日雪村底栏。",
+  "author": "殊途",
+  "minServerVersion": "0.17.53",
+  "colorScheme": "light",
+  "allowThemeSwitch": true,
+  "light": {
+    "background": "#FDF5F3",
+    "elevated": "#FFF8F6",
+    "surface": "#FFFFFF",
+    "mutedSurface": "#F7E9E6",
+    "raisedSurface": "#FBDCE0",
+    "text": "#2A1F22",
+    "secondary": "#5C494E",
+    "muted": "#6E5A60",
+    "line": "#EDD6D2",
+    "accent": "#D13344",
+    "onAccent": "#FFFFFF",
+    "glow": "#FCE1DC"
+  },
+  "dark": {
+    "background": "#121822",
+    "elevated": "#161E2C",
+    "surface": "#1B2230",
+    "mutedSurface": "#222A3A",
+    "raisedSurface": "#3C2730",
+    "text": "#FAF4EC",
+    "secondary": "#D6CFC7",
+    "muted": "#A8B2C2",
+    "line": "#394152",
+    "accent": "#F27482",
+    "onAccent": "#380D16",
+    "glow": "#4A2E3A"
+  },
+  "layout": {
+    "navigation": "topbar",
+    "home": "spotlight",
+    "libraries": "shelves",
+    "detail": "cinema",
+    "typography": "system",
+    "width": 1800,
+    "rhythm": 4,
+    "radius": 16
+  },
+  "design": {
+    "homeOrder": ["resume", "libraries", "latest", "nextUp", "stats"],
+    "navigation": ["home", "libraries", "favorites"],
+    "search": true,
+    "carousel": 5,
+    "focusSource": "mixed",
+    "heroLayout": "overlay",
+    "heroAlign": "left",
+    "heroPosition": "center",
+    "heroHeight": 460,
+    "motion": "snow",
+    "resumeMeta": true,
+    "libraryTitle": true,
+    "cardsPerRow": {
+      "resume": 4,
+      "libraries": 5,
+      "latest": 7
+    },
+    "cardRatios": {
+      "resume": "wide",
+      "libraries": "wide",
+      "latest": "poster"
+    },
+    "assets": {
+      "decoration": "garland-4k.webp",
+      "background": "snow-day-bg.webp",
+      "heroFallback": "winter-day.webp",
+      "preview": "preview.webp",
+      "avatarDecoration": "avatar-hat.webp",
+      "heroDecoration": "hero-sleigh.webp",
+      "snowflake": "snowflake.svg",
+      "sectionIcon": "section-bell.webp",
+      "libraryBadge": "library-holly.webp",
+      "moviesIcon": "movies-tree.svg",
+      "seriesIcon": "series-snowman.svg",
+      "episodesIcon": "episodes-gift.svg",
+      "footerDecoration": "footer-village.webp"
+    }
+  }
+}

@@ -117,6 +117,7 @@ type manifest struct {
 		Title string `json:"title"`
 		Path  string `json:"path"`
 	} `json:"page"`
+	skinCover string
 }
 
 var (
@@ -295,6 +296,11 @@ func cmdBuild(args []string) error {
 	manifestName := "manifest.json"
 	if *skin != "" {
 		manifestName = "skin.json"
+		if m.Protocol == 2 {
+			if err := copyDir(*skin, work); err != nil {
+				return err
+			}
+		}
 	} else {
 		assets := filepath.Join(*dir, "assets")
 		if st, err := os.Stat(assets); err == nil && st.IsDir() {
@@ -316,6 +322,10 @@ func cmdBuild(args []string) error {
 	sum, size, err := hashFile(zipPath)
 	if err != nil {
 		return err
+	}
+	if *skin != "" && ((m.Protocol == 1 && size > 256<<10) || size > maxSkinBundle) {
+		_ = os.Remove(zipPath)
+		return errors.New("皮肤 ZIP 超出协议允许的大小")
 	}
 	fmt.Println(zipPath, sum, size)
 	return nil
@@ -426,6 +436,7 @@ type indexVersion struct {
 	Size             int64    `json:"size"`
 	Changelog        string   `json:"changelog,omitempty"`
 	ReleasedAt       int64    `json:"releasedAt,omitempty"`
+	PreviewWebP      string   `json:"previewWebp,omitempty"`
 }
 
 // defaultIndexName 新建清单时的仓库名称：官方仓库为“NovaEmby 官方插件”，其他仓库按 GitHub 仓库名
@@ -519,7 +530,7 @@ func cmdAdd(args []string) error {
 	}
 	sort.Strings(plats)
 	v := indexVersion{Version: m.Version, Protocol: m.Protocol, MinServerVersion: m.MinServerVersion, Platforms: plats, URL: *url,
-		SHA256: sum, Size: size, Changelog: strings.TrimSpace(*changelog), ReleasedAt: time.Now().Unix()}
+		SHA256: sum, Size: size, Changelog: strings.TrimSpace(*changelog), ReleasedAt: time.Now().Unix(), PreviewWebP: m.skinCover}
 	entries := indexEntries(idx, *skin)
 	found := false
 	for i := range *entries {

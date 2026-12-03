@@ -1,0 +1,72 @@
+.hero {
+  background-color: #162230;
+  background-image: linear-gradient(90deg, #101A28E8, transparent);
+}
+
+.hero-title {
+  color: #FFF9EF;
+  font-size: 40px;
+  font-weight: 800;
+}
+
+.hero-button {
+  color: #FFFFFF;
+  background-color: #D43345;
+  background-image: linear-gradient(135deg, #E23D4E, #B41F35);
+  border-color: #C4293B;
+  box-shadow: 0 6px 20px #C82D3F59;
+}
+
+.hero-button-hover {
+  color: #FFFFFF;
+  background-color: #E24152;
+  background-image: linear-gradient(135deg, #F04B5C, #C8273E);
+  border-color: #E85A69;
+  box-shadow: 0 8px 24px #E23D4E66;
+}
+
+.hero-button-active {
+  color: #FFF5F5;
+  background-color: #A81E31;
+  background-image: linear-gradient(135deg, #B82336, #8F1527);
+  border-color: #9A1B2C;
+  box-shadow: 0 2px 8px #080C1566;
+}
+
+.section-title {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.progress {
+  background-color: #2E9A62;
+}
+
+.stats-movies {
+  color: #9A4A0E;
+  background-color: #FFF3E2;
+  background-image: linear-gradient(150deg, #FFF7EB, #FDE3C4);
+  border-color: #E8BC82;
+  box-shadow: 0 4px 12px #8A50181F;
+}
+
+.stats-series {
+  color: #196B44;
+  background-color: #E9F7F0;
+  background-image: linear-gradient(150deg, #F2FBF6, #D2EDE0);
+  border-color: #82C4A0;
+  box-shadow: 0 4px 12px #196B441F;
+}
+
+.stats-episodes {
+  color: #B0253C;
+  background-color: #FFEDF0;
+  background-image: linear-gradient(150deg, #FFF5F7, #FCD8E0);
+  border-color: #E699AA;
+  box-shadow: 0 4px 12px #B0253C1F;
+}
+
+.tabbar {
+  border-color: #EDD6D2;
+  box-shadow: 0 2px 12px #080C151A;
+}
