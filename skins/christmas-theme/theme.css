@@ -1,3 +1,7 @@
+.topbar {
+  background-image: linear-gradient(180deg, #D1334414, transparent);
+}
+
 .hero {
   background-color: #162230;
   background-image: linear-gradient(90deg, #101A28E8, transparent);
@@ -7,6 +11,7 @@
   color: #FFF9EF;
   font-size: 40px;
   font-weight: 800;
+  letter-spacing: -0.02em;
 }
 
 .hero-button {
@@ -36,6 +41,7 @@
 .section-title {
   font-size: 20px;
   font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
 .progress {
@@ -64,6 +70,11 @@
   background-image: linear-gradient(150deg, #FFF5F7, #FCD8E0);
   border-color: #E699AA;
   box-shadow: 0 4px 12px #B0253C1F;
+}
+
+.footer {
+  background-image: linear-gradient(180deg, transparent, #D1334414);
+  box-shadow: 0 -2px 12px #080C1514;
 }
 
 .tabbar {
