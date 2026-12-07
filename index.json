@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.4",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.0.4/novaforge-1.0.4.zip",
+          "sha256": "293f14c6c99bdebc9fe68e599f5ca90b8cb2c252f780bc3b55d5e007af96bba7",
+          "size": 8713398,
+          "changelog": "## 1.0.4\n\n- 取消顶部导航栏（Logo 与菜单行）吸顶固定定位，随页面自然滚动，避免内嵌页滚动时内容与顶栏重叠。",
+          "releasedAt": 1796613662
+        },
+        {
           "version": "1.0.3",
           "protocol": 1,
           "minServerVersion": "0.17.73",
