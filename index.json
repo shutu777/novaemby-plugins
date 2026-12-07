@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.6",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.0.6/novaforge-1.0.6.zip",
+          "sha256": "19c06266b0d8ddad88f4ad1d2acc4a2c5e60c5938534ca69b4f51520f2f69e08",
+          "size": 8730873,
+          "changelog": "## 1.0.6\n\n- 修复扫描时旋转图标速度过快的问题：将同步图标旋转周期放缓至 `2.2s`，并修正 `prefers-reduced-motion: reduce` 下 `animation-duration: 0.01ms` 与 `infinite` 叠加导致极速狂转的样式 bug（改为 `animation: none`）。",
+          "releasedAt": 1796614107
+        },
+        {
           "version": "1.0.5",
           "protocol": 1,
           "minServerVersion": "0.17.73",
