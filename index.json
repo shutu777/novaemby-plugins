@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.1.0",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.1.0/novaforge-1.1.0.zip",
+          "sha256": "e661b9aa8b900a5ecc2e6d0cfc1208409e7bd0c90f8e3c284c3058414cc61277",
+          "size": 8703080,
+          "changelog": "## 1.1.0\n\n- **彻底重构为极速直扫引擎**：抛弃传统「先全量同步 46 万条到 SQLite 再分析」的慢速流程，不再需要漫长前置同步：\n  - **刮削异常极速直扫**：仅 4 并发直扫 `Movie + Series`（跳过海量单集），数秒即可出结果；\n  - **重复媒体极速直扫**：电影 4 并发直扫 + 剧集优先直接并发遍历容器挂载的 `.strm` / 视频目录秒级检出重复，仅对检出的重复剧集按需反查 Nova 条目 ID 与精准文件大小（挂载目录不可读时自动回退并发回环接口）。\n- 新增重复版本分辨率（`4K` / `1080p` / `720p`）标签与兜底排序，`.strm` 无大小信息时优先保留高分辨率版本。\n- 新增「中止同步」按钮、修复搜索框输入失焦与尾页删除翻页同步，修复回环自动探测端口时的并发数据竞争。",
+          "releasedAt": 1796612376
+        },
+        {
           "version": "1.0.0",
           "protocol": 1,
           "minServerVersion": "0.17.73",
