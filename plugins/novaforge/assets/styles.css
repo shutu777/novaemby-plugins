@@ -206,7 +206,7 @@ code { font-family: var(--mono); font-size: 12px; background: var(--surface-2); 
 }
 .btn-sync:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
 .btn-sync:disabled { opacity: 0.6; cursor: not-allowed; }
-.btn-sync.is-spinning .sync-ico svg { animation: spin 1s linear infinite; }
+.btn-sync.is-spinning .sync-ico svg { animation: spin 2.2s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .icon-btn {
@@ -687,5 +687,5 @@ tbody tr:hover { background: var(--surface-2); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
 }
