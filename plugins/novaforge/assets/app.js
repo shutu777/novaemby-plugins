@@ -42,6 +42,8 @@
       historyDays: 7,
       settingsLoaded: false,
       supported: true,
+      useProxy: false,
+      reqSeq: 0,
       data: null,
     },
     testConn: null,
@@ -1228,12 +1230,106 @@
     return { itemId, name, kind, libraryId, libraryName, category, message, path, failedAt, attempts };
   }
 
+  async function fetchHostAdminJSON(absPath, opts) {
+    const options = opts || {};
+    const method = (options.method || "GET").toUpperCase();
+    const headers = new Headers({ Accept: "application/json" });
+    if (options.body !== undefined) headers.set("Content-Type", "application/json");
+    if (!["GET", "HEAD"].includes(method)) {
+      const token = C.csrf();
+      if (token) headers.set("X-Nova-CSRF", token);
+    }
+    const resp = await fetch(absPath, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+    const text = await resp.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch { data = null; }
+    }
+    const msg = (data && (data.error || data.message)) || (text && text.length < 160 ? text.trim() : "") || `宿主接口返回 ${resp.status}`;
+    return { status: resp.status, ok: resp.ok, data, message: msg };
+  }
+
+  function extractHistoryDays(obj) {
+    if (!obj || typeof obj !== "object") return 0;
+    const raw = obj.probeHistoryDays !== undefined ? obj.probeHistoryDays
+      : (obj.ProbeHistoryDays !== undefined ? obj.ProbeHistoryDays : (obj.settings && obj.settings.probeHistoryDays));
+    const n = C.num(raw);
+    return n > 0 ? Math.round(n) : 0;
+  }
+
+  async function loadProbeFailures(qs) {
+    const direct = await fetchHostAdminJSON(`/api/v1/admin/metadata/probe/failures?${qs.toString()}`);
+    if (direct.ok && direct.data && typeof direct.data === "object") {
+      state.probe.useProxy = false;
+      const items = Array.isArray(direct.data.items) ? direct.data.items : [];
+      const next = direct.data.next != null ? String(direct.data.next) : "";
+      return { supported: true, items, next };
+    }
+    if (direct.status === 404 || direct.status === 501) {
+      state.probe.useProxy = false;
+      return { supported: false, items: [], next: "" };
+    }
+    if (direct.status === 401 || direct.status === 403) {
+      const proxied = await C.api(`./api/probe-failures?${qs.toString()}`);
+      state.probe.useProxy = true;
+      return proxied;
+    }
+    throw new Error(direct.message);
+  }
+
+  async function loadProbeSettings() {
+    const direct = await fetchHostAdminJSON("/api/v1/admin/metadata/settings");
+    if (direct.ok && direct.data && typeof direct.data === "object") {
+      return { supported: true, probeHistoryDays: extractHistoryDays(direct.data) || 7 };
+    }
+    if (direct.status === 404 || direct.status === 501) {
+      return { supported: false, probeHistoryDays: 7 };
+    }
+    if (direct.status === 401 || direct.status === 403) {
+      return C.api("./api/probe-failures/settings");
+    }
+    return null;
+  }
+
+  async function saveProbeHistoryDays(days) {
+    if (!state.probe.useProxy) {
+      const direct = await fetchHostAdminJSON("/api/v1/admin/metadata/settings", {
+        method: "PUT",
+        body: { probeHistoryDays: days },
+      });
+      if (direct.ok) return;
+      if (direct.status !== 401 && direct.status !== 403) {
+        throw new Error(direct.message);
+      }
+    }
+    await C.api("./api/probe-failures/settings", { method: "POST", body: { probeHistoryDays: days } });
+  }
+
+  function buildProbeExportURL(f) {
+    const qs = new URLSearchParams({ scope: f.scope });
+    if (f.libraryId) qs.set("libraryId", f.libraryId);
+    if (f.kind) qs.set("kind", f.kind);
+    if (f.category) qs.set("category", f.category);
+    if (f.includePath) qs.set("includePath", "true");
+    if (f.useProxy) {
+      return new URL(`./api/probe-failures/export?${qs.toString()}`, document.baseURI).toString();
+    }
+    return `/api/v1/admin/metadata/probe/failures/export?${qs.toString()}`;
+  }
+
   async function renderProbeView() {
     const activeEl = document.activeElement;
     const keepFocus = activeEl && activeEl.id === "pbCatInput";
     const selPos = keepFocus ? activeEl.selectionStart : null;
 
     const f = state.probe;
+    const seq = ++f.reqSeq;
+
     if (state.libraries === null) {
       try {
         const lr = await C.api("./api/libraries");
@@ -1249,17 +1345,20 @@
     if (f.category) qs.set("category", f.category);
     if (f.after) qs.set("after", f.after);
 
-    const reqs = [C.api(`./api/probe-failures?${qs.toString()}`)];
+    const reqs = [loadProbeFailures(qs)];
     if (!f.settingsLoaded) {
-      reqs.push(C.api("./api/probe-failures/settings").catch(() => null));
+      reqs.push(loadProbeSettings().catch(() => null));
     }
     const [data, setRes] = await Promise.all(reqs);
+    if (seq !== f.reqSeq || state.view !== "probe") return;
+
     f.data = data;
     f.supported = data.supported !== false;
     f.next = data.next || "";
     if (setRes && typeof setRes === "object") {
       f.settingsLoaded = true;
-      if (C.num(setRes.probeHistoryDays) > 0) f.historyDays = C.num(setRes.probeHistoryDays);
+      const d = extractHistoryDays(setRes);
+      if (d > 0) f.historyDays = d;
     }
     syncURL("replace");
 
@@ -1294,12 +1393,7 @@
       .map((l) => `<option value="${C.esc(l.id)}"${f.libraryId === l.id ? " selected" : ""}>${C.esc(l.name)}</option>`)
       .join("");
 
-    const exportQS = new URLSearchParams({ scope: f.scope });
-    if (f.libraryId) exportQS.set("libraryId", f.libraryId);
-    if (f.kind) exportQS.set("kind", f.kind);
-    if (f.category) exportQS.set("category", f.category);
-    if (f.includePath) exportQS.set("includePath", "true");
-    const exportHref = new URL(`./api/probe-failures/export?${exportQS.toString()}`, document.baseURI).toString();
+    const exportHref = buildProbeExportURL(f);
 
     let tableHTML = "";
     if (!items.length) {
@@ -1394,7 +1488,7 @@
             </label>
             <div class="row-actions" style="align-items:center;gap:6px;">
               <span style="font-size:12px;color:var(--muted);white-space:nowrap;">历史保留</span>
-              <input type="number" id="pbDaysInput" min="1" max="365" value="${C.esc(String(f.historyDays))}" aria-label="失败历史保留天数" style="width:68px;padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--surface-2);color:var(--text-1);font-size:12.5px;">
+              <input type="number" id="pbDaysInput" min="1" max="365" value="${C.esc(String(f.historyDays))}" aria-label="失败历史保留天数" style="width:68px;padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--surface-2);color:var(--text);font-size:12.5px;">
               <span style="font-size:12px;color:var(--muted);">天</span>
               <button type="button" class="btn small" id="pbSaveDays">保存</button>
             </div>
@@ -1427,12 +1521,7 @@
     $("pbLibSel").addEventListener("change", (e) => { f.libraryId = e.target.value; resetAndReload(); });
     $("pbIncludePath").addEventListener("change", (e) => {
       f.includePath = e.target.checked;
-      const nextQS = new URLSearchParams({ scope: f.scope });
-      if (f.libraryId) nextQS.set("libraryId", f.libraryId);
-      if (f.kind) nextQS.set("kind", f.kind);
-      if (f.category) nextQS.set("category", f.category);
-      if (f.includePath) nextQS.set("includePath", "true");
-      $("pbExportBtn").href = new URL(`./api/probe-failures/export?${nextQS.toString()}`, document.baseURI).toString();
+      $("pbExportBtn").href = buildProbeExportURL(f);
     });
 
     let catTimer = null;
@@ -1451,7 +1540,7 @@
       }
       btn.disabled = true;
       try {
-        await C.api("./api/probe-failures/settings", { method: "POST", body: { probeHistoryDays: days } });
+        await saveProbeHistoryDays(days);
         f.historyDays = days;
         f.settingsLoaded = true;
         C.toast(`已将探测失败历史保留天数更新为 ${days} 天`);
@@ -1773,6 +1862,8 @@
       applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
     });
     $("refreshBtn").addEventListener("click", async () => {
+      state.probe.settingsLoaded = false;
+      state.libraries = null;
       await loadBootstrap(true);
       await renderView();
       C.toast("已刷新");

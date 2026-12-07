@@ -144,13 +144,17 @@ func (c *novaClient) do(ctx context.Context, method, reqPath string) ([]byte, in
 }
 
 func (c *novaClient) doWithBody(ctx context.Context, method, reqPath string, reqBody []byte, contentType string) ([]byte, int, string, error) {
+	return c.doWithHeaders(ctx, method, reqPath, reqBody, contentType, "application/json")
+}
+
+func (c *novaClient) doWithHeaders(ctx context.Context, method, reqPath string, reqBody []byte, contentType, accept string) ([]byte, int, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return c.doOnce(ctx, c.baseURL, method, reqPath, reqBody, contentType)
+	return c.doOnce(ctx, c.baseURL, method, reqPath, reqBody, contentType, accept)
 }
 
-func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string, reqBody []byte, contentType string) ([]byte, int, string, error) {
+func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string, reqBody []byte, contentType, accept string) ([]byte, int, string, error) {
 	var bodyReader io.Reader
 	if len(reqBody) > 0 {
 		bodyReader = strings.NewReader(string(reqBody))
@@ -160,7 +164,10 @@ func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string, r
 		return nil, 0, "", fmt.Errorf("构造宿主请求失败: %w", err)
 	}
 	req.Header.Set("X-Emby-Token", c.apiKey)
-	req.Header.Set("Accept", "application/json")
+	if accept == "" {
+		accept = "application/json"
+	}
+	req.Header.Set("Accept", accept)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -711,7 +718,7 @@ func (c *novaClient) ExportProbeFailuresCSV(ctx context.Context, q ProbeFailures
 	if err != nil {
 		return nil, "", err
 	}
-	body, _, ct, err := c.do(ctx, http.MethodGet, "/api/v1/admin/metadata/probe/failures/export?"+vals.Encode())
+	body, _, ct, err := c.doWithHeaders(ctx, http.MethodGet, "/api/v1/admin/metadata/probe/failures/export?"+vals.Encode(), nil, "", "text/csv, */*")
 	if err != nil {
 		if isProbeUnsupportedStatus(err) {
 			return nil, "", errProbeNotSupported
