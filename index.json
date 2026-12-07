@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.8",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.0.8/novaforge-1.0.8.zip",
+          "sha256": "8e22e86953de47e4b89b4206a997f7b05894957c1812fb338afa7d365a70c271",
+          "size": 8736877,
+          "changelog": "## 1.0.8\n\n- 优化删除/清理完成后的结果统计提示：当清理对象为 STRM 等无本地体积文件（`freedSize == 0`）时，不再显示空的 `释放 —` / `预计可释放 —`，仅展示准确的成功/失败数量；同时对返回字段做数值兜底防止出现 `undefined`。\n- 修复在第 2 页及以后删除条目导致总页数收缩时当前页变空的问题：`ListScrapeAnomalies` 与 `ListDuplicateGroups` 自动将越界页码回退到最后一页有效数据。",
+          "releasedAt": 1796615576
+        },
+        {
           "version": "1.0.7",
           "protocol": 1,
           "minServerVersion": "0.17.73",
