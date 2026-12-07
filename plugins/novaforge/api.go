@@ -434,7 +434,10 @@ func (a *application) deleteScrapeAnomaliesAPI(h *sdk.Host, r *sdk.Request) *sdk
 		return fail(http.StatusBadRequest, err.Error())
 	}
 
-	succeeded, failed := deleteConcurrent(r.Context, targetIDs, a.deleteConcurrency(), client.DeleteItem)
+	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
+	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
+	defer cancel()
+	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteItem)
 	if len(succeeded) > 0 {
 		_ = a.store.RemoveItems(succeeded)
 		if h != nil {
@@ -589,7 +592,10 @@ func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 		})
 	}
 
-	succeeded, failed := deleteConcurrent(r.Context, targetIDs, a.deleteConcurrency(), client.DeleteVersion)
+	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
+	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
+	defer cancel()
+	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteVersion)
 	var freed int64
 	for _, id := range succeeded {
 		freed += sizeMap[id]

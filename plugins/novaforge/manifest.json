@@ -1,7 +1,7 @@
 {
   "id": "novaforge",
   "name": "NovaForge",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "protocol": 1,
   "minServerVersion": "0.17.73",
   "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测（缺失封面、缺失 TMDB/IMDB 外部 ID）、单条与批量自动补封面、重复媒体检测（电影同库 TMDB 去重、剧集同剧同季同集及多集合并精准识别，支持单/双版本库模式）与智能保留最大版本的预览清理；基于宿主回环接口与本地 SQLite 缓存运行，全路由管理员鉴权与防 SSRF/CSRF 加固。",
@@ -184,8 +184,8 @@
       "key": "deleteConcurrency",
       "type": "int",
       "label": "批量清理并发数",
-      "description": "执行批量删除重复版本或刮削异常时的最大并发请求数（1–5），默认 3。",
-      "default": 3,
+      "description": "执行批量删除时的并发数（1–5）。NovaEmby 深度删除内部使用排他锁，并发过高会触发 503 锁超时，强烈建议保持默认 1（串行 + 503 自动退避重试）。",
+      "default": 1,
       "min": 1,
       "max": 5
     }

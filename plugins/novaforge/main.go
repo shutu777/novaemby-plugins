@@ -44,7 +44,7 @@ func (a *application) setConfig(c sdk.Config) {
 func (a *application) deleteConcurrency() int {
 	n := int(a.cfg().Int("deleteConcurrency"))
 	if n < 1 || n > 5 {
-		return 3
+		return 1
 	}
 	return n
 }

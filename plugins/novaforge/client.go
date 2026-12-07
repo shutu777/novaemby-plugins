@@ -22,7 +22,7 @@ const (
 	enrichBatchSize     = 50
 	maxResponseBodySize = 32 << 20 // 32 MiB 防内存放大
 	httpConnectTimeout  = 10 * time.Second
-	httpRequestTimeout  = 60 * time.Second
+	httpRequestTimeout  = 120 * time.Second // 兼容剧集深度删除（deep=true）较长耗时
 )
 
 var validItemIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -490,42 +490,84 @@ func (c *novaClient) SeriesEpisodesWithSize(ctx context.Context, seriesID string
 	return all, nil
 }
 
-// DeleteItem 删除宿主媒体条目。
+// DeleteItem 删除宿主媒体条目（NovaEmby 自动按媒体库设置执行深度删除 deep=true）。
 // 优先使用 RESTful DELETE /emby/Items/{id}，若宿主返回 404/405 再回退 POST /emby/Items/Delete?Ids={id}。
+// 遇到 503（宿主深度删除锁忙）或 429（限流）时自动指数退避重试。
 // 所有凭据均只放 X-Emby-Token 请求头，不放 URL。
 func (c *novaClient) DeleteItem(ctx context.Context, itemID string) error {
 	if err := validateItemID(itemID); err != nil {
 		return err
 	}
-	_, status, _, err := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(itemID))
-	if err == nil {
-		return nil
-	}
-	if status == http.StatusMethodNotAllowed || status == http.StatusNotFound {
-		q := url.Values{}
-		q.Set("Ids", itemID)
-		_, _, _, err2 := c.do(ctx, http.MethodPost, "/emby/Items/Delete?"+q.Encode())
-		if err2 == nil {
-			return nil
+	return c.doDeleteWithRetry(ctx, func() (int, error) {
+		_, status, _, err := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(itemID))
+		if err == nil {
+			return status, nil
 		}
-		return err2
-	}
-	return err
+		if status == http.StatusMethodNotAllowed || status == http.StatusNotFound {
+			q := url.Values{}
+			q.Set("Ids", itemID)
+			_, status2, _, err2 := c.do(ctx, http.MethodPost, "/emby/Items/Delete?"+q.Encode())
+			return status2, err2
+		}
+		return status, err
+	})
 }
 
-// DeleteVersion 删除重复媒体的指定版本（优先尝试 DeleteVersion，不支持时回退 DeleteItem）。
+// DeleteVersion 删除重复媒体的指定版本（优先尝试 DeleteVersion，不支持时回退 DeleteItem，带 503 退避重试）。
 func (c *novaClient) DeleteVersion(ctx context.Context, itemID string) error {
 	if err := validateItemID(itemID); err != nil {
 		return err
 	}
-	_, status, _, err := c.do(ctx, http.MethodPost, "/emby/Items/"+url.PathEscape(itemID)+"/DeleteVersion")
-	if err == nil {
-		return nil
+	return c.doDeleteWithRetry(ctx, func() (int, error) {
+		_, status, _, err := c.do(ctx, http.MethodPost, "/emby/Items/"+url.PathEscape(itemID)+"/DeleteVersion")
+		if err == nil {
+			return status, nil
+		}
+		if status == http.StatusMethodNotAllowed || status == http.StatusNotFound || status == http.StatusBadRequest {
+			_, status2, _, err2 := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(itemID))
+			if err2 == nil {
+				return status2, nil
+			}
+			if status2 == http.StatusMethodNotAllowed || status2 == http.StatusNotFound {
+				q := url.Values{}
+				q.Set("Ids", itemID)
+				_, status3, _, err3 := c.do(ctx, http.MethodPost, "/emby/Items/Delete?"+q.Encode())
+				return status3, err3
+			}
+			return status2, err2
+		}
+		return status, err
+	})
+}
+
+var deleteRetryBackoffs = []time.Duration{
+	1500 * time.Millisecond,
+	3 * time.Second,
+	5 * time.Second,
+	8 * time.Second,
+}
+
+func (c *novaClient) doDeleteWithRetry(ctx context.Context, attempt func() (int, error)) error {
+	var lastErr error
+	for i := 0; i <= len(deleteRetryBackoffs); i++ {
+		status, err := attempt()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if status != http.StatusServiceUnavailable && status != http.StatusTooManyRequests {
+			return err
+		}
+		if i == len(deleteRetryBackoffs) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(deleteRetryBackoffs[i]):
+		}
 	}
-	if status == http.StatusMethodNotAllowed || status == http.StatusNotFound || status == http.StatusBadRequest {
-		return c.DeleteItem(ctx, itemID)
-	}
-	return err
+	return lastErr
 }
 
 // RemoteImageInfo 宿主返回的远程封面候选。
