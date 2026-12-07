@@ -1,7 +1,7 @@
 {
   "id": "novaforge",
   "name": "NovaForge",
-  "version": "1.1.1",
+  "version": "1.0.1",
   "protocol": 1,
   "minServerVersion": "0.17.73",
   "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测（缺失封面、缺失 TMDB/IMDB 外部 ID）、单条与批量自动补封面、重复媒体检测（电影同库 TMDB 去重、剧集同剧同季同集及多集合并精准识别，支持单/双版本库模式）与智能保留最大版本的预览清理；基于宿主回环接口与本地 SQLite 缓存运行，全路由管理员鉴权与防 SSRF/CSRF 加固。",
