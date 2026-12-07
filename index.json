@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.3",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.0.3/novaforge-1.0.3.zip",
+          "sha256": "9fcb1c1e54674aee20579e092c795032eb84f047d7f66bf8ee2760b0d83e4201",
+          "size": 8713414,
+          "changelog": "## 1.0.3\n\n- 新增「跨媒体库查重检测」设置项（`crossLibraryDedup`，默认开启）：\n  - 开启时，电影与剧集均按全局 TMDB ID 跨媒体库归并查重，可检出同一影片被误分到不同媒体库的重复；\n  - 关闭时，仅在同一媒体库内查重（适合 1080P 库与 4K 独立库共存场景）。\n- 重复媒体版本卡片新增单条所属媒体库标签，跨库重复来源一目了然；设置页同步展示跨库查重开关状态。",
+          "releasedAt": 1796613572
+        },
+        {
           "version": "1.0.2",
           "protocol": 1,
           "minServerVersion": "0.17.73",
