@@ -1,0 +1,519 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultServerURL    = "http://127.0.0.1:8096"
+	fallbackServerURL   = "http://127.0.0.1:8098"
+	defaultPageSize     = 1000
+	enrichBatchSize     = 50
+	maxResponseBodySize = 32 << 20 // 32 MiB 防内存放大
+	httpConnectTimeout  = 10 * time.Second
+	httpRequestTimeout  = 60 * time.Second
+)
+
+var validItemIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// validateItemID 严格校验条目 ID，防止路径穿越、查询参数注入或异常字符。
+func validateItemID(id string) error {
+	if !validItemIDRe.MatchString(id) {
+		return fmt.Errorf("无效的条目 ID")
+	}
+	return nil
+}
+
+// validateLoopbackServerURL 严格校验宿主地址，仅允许本机回环地址，防止 SSRF 与管理员 API Key 外泄。
+// 允许留空（回退到 http://127.0.0.1:8096）。
+func validateLoopbackServerURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultServerURL, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("宿主地址格式不正确")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("宿主地址仅支持 http 或 https 协议")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("宿主地址不允许包含用户名或密码")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("宿主地址不允许包含查询参数或片段")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("宿主地址只填协议、主机和端口，不要包含路径")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", fmt.Errorf("宿主地址缺少主机名")
+	}
+	if !isLoopbackHost(host) {
+		return "", fmt.Errorf("出于安全策略，宿主地址仅允许本机回环地址（127.0.0.1 / localhost / [::1]）")
+	}
+	return strings.TrimRight(u.Scheme+"://"+u.Host, "/"), nil
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// novaClient 封装对 NovaEmby 宿主回环接口的安全访问。
+// 安全保证：
+//   - 仅允许回环地址（测试可通过 allowCustomBaseForTest 注入 httptest 回环地址，本身也是 127.0.0.1）；
+//   - 禁用 HTTP 代理（Proxy: nil），避免 HTTP_PROXY 将管理员 API Key 转发给外部代理；
+//   - 禁用自动重定向（CheckRedirect 返回 http.ErrUseLastResponse），避免跨主机重定向泄漏 X-Emby-Token；
+//   - API Key 仅通过 X-Emby-Token 请求头传递，绝不出现在 URL 查询参数、错误消息或日志中；
+//   - 解析 JSON 前先检查状态码与 Content-Type，正确处理宿主鉴权错误返回的纯文本（文档 5.1 节）。
+type novaClient struct {
+	mu           sync.RWMutex
+	baseURL      string
+	autoFallback bool
+	apiKey       string
+	http         *http.Client
+}
+
+func newNovaClient(serverURL, apiKey string) (*novaClient, error) {
+	base, err := validateLoopbackServerURL(serverURL)
+	if err != nil {
+		return nil, err
+	}
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return nil, errors.New("未配置宿主管理员 API 密钥，请在 NovaEmby 插件设置中填写 serverApiKey")
+	}
+	return &novaClient{
+		baseURL:      base,
+		autoFallback: strings.TrimSpace(serverURL) == "",
+		apiKey:       key,
+		http: &http.Client{
+			Timeout: httpRequestTimeout,
+			Transport: &http.Transport{
+				Proxy:                 nil, // 回环访问绝不走代理，防止 API Key 外泄
+				DialContext:           (&net.Dialer{Timeout: httpConnectTimeout, KeepAlive: 30 * time.Second}).DialContext,
+				MaxIdleConns:          8,
+				MaxIdleConnsPerHost:   8,
+				IdleConnTimeout:       60 * time.Second,
+				ResponseHeaderTimeout: 45 * time.Second,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+type hostHTTPError struct {
+	Status int
+	Detail string
+}
+
+func (e *hostHTTPError) Error() string {
+	switch e.Status {
+	case http.StatusUnauthorized:
+		return "宿主返回 401：管理员 API 密钥无效或已失效，请在插件设置中检查"
+	case http.StatusForbidden:
+		return "宿主返回 403：该 API 密钥缺少管理员权限"
+	case http.StatusNotFound:
+		return "宿主返回 404：目标条目或接口不存在"
+	default:
+		if e.Detail != "" {
+			return fmt.Sprintf("宿主接口返回 %d：%s", e.Status, e.Detail)
+		}
+		return fmt.Sprintf("宿主接口返回 %d", e.Status)
+	}
+}
+
+// do 执行对宿主的 HTTP 请求。path 必须以 "/" 开头。
+// 返回响应体字节；绝不在错误消息中暴露 API Key。
+func (c *novaClient) do(ctx context.Context, method, reqPath string) ([]byte, int, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.RLock()
+	base := c.baseURL
+	c.mu.RUnlock()
+
+	body, status, ct, err := c.doOnce(ctx, base, method, reqPath)
+	if err != nil && c.autoFallback && base == defaultServerURL && isConnRefused(err) {
+		if body2, status2, ct2, err2 := c.doOnce(ctx, fallbackServerURL, method, reqPath); err2 == nil {
+			c.mu.Lock()
+			c.baseURL = fallbackServerURL
+			c.mu.Unlock()
+			return body2, status2, ct2, nil
+		}
+	}
+	return body, status, ct, err
+}
+
+func isConnRefused(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "connection refused")
+}
+
+func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string) ([]byte, int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, method, base+reqPath, nil)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("构造宿主请求失败: %w", err)
+	}
+	req.Header.Set("X-Emby-Token", c.apiKey)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("连接 NovaEmby 宿主失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize))
+	if err != nil {
+		return nil, resp.StatusCode, resp.Header.Get("Content-Type"), fmt.Errorf("读取宿主响应失败: %w", err)
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := sanitizeErrorBody(body)
+		return body, resp.StatusCode, ct, &hostHTTPError{Status: resp.StatusCode, Detail: snippet}
+	}
+	return body, resp.StatusCode, ct, nil
+}
+
+func (c *novaClient) getJSON(ctx context.Context, reqPath string, out any) error {
+	body, status, ct, err := c.do(ctx, http.MethodGet, reqPath)
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return fmt.Errorf("宿主接口返回空响应（状态 %d）", status)
+	}
+	if ct != "" && !strings.Contains(ct, "json") {
+		return fmt.Errorf("宿主接口返回了非 JSON 响应（%s）", ct)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("解析宿主 JSON 响应失败: %w", err)
+	}
+	return nil
+}
+
+func sanitizeErrorBody(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}
+
+// HostServerInfo 宿主基本信息。
+type HostServerInfo struct {
+	ServerName  string `json:"ServerName"`
+	Version     string `json:"Version"`
+	ProductName string `json:"ProductName"`
+	ID          string `json:"Id"`
+}
+
+// TestConnection 校验与 NovaEmby 宿主的回环连接及管理员密钥有效性。
+func (c *novaClient) TestConnection(ctx context.Context) (*HostServerInfo, error) {
+	var info HostServerInfo
+	if err := c.getJSON(ctx, "/emby/System/Info", &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// ItemCounts 读取 NovaEmby 宿主媒体总数（文档 5.1 节：使用 MovieCount/SeriesCount/EpisodeCount）。
+func (c *novaClient) ItemCounts(ctx context.Context) (ItemCounts, error) {
+	var counts ItemCounts
+	if err := c.getJSON(ctx, "/emby/Items/Counts", &counts); err != nil {
+		return ItemCounts{}, err
+	}
+	return counts, nil
+}
+
+// VirtualFolder 宿主媒体库信息（仅在插件服务端内部用于分库同步与归属库名，不向前端暴露物理路径配置）。
+type VirtualFolder struct {
+	ItemID         string   `json:"ItemId"`
+	ID             string   `json:"Id"`
+	Name           string   `json:"Name"`
+	CollectionType string   `json:"CollectionType"`
+	Locations      []string `json:"Locations"`
+}
+
+func (vf VirtualFolder) EffectiveID() string {
+	if strings.TrimSpace(vf.ItemID) != "" {
+		return strings.TrimSpace(vf.ItemID)
+	}
+	return strings.TrimSpace(vf.ID)
+}
+
+// VirtualFolders 获取宿主媒体库列表。
+func (c *novaClient) VirtualFolders(ctx context.Context) ([]VirtualFolder, error) {
+	var folders []VirtualFolder
+	if err := c.getJSON(ctx, "/emby/Library/VirtualFolders", &folders); err != nil {
+		return nil, err
+	}
+	return folders, nil
+}
+
+// hostMediaItem 对应 NovaEmby /emby/Items 返回的条目结构。
+type hostMediaItem struct {
+	ID                string            `json:"Id"`
+	Name              string            `json:"Name"`
+	Type              string            `json:"Type"`
+	ImageTags         map[string]string `json:"ImageTags"`
+	Path              string            `json:"Path"`
+	ProviderIDs       map[string]string `json:"ProviderIds"`
+	SeriesID          string            `json:"SeriesId"`
+	SeriesName        string            `json:"SeriesName"`
+	Size              int64             `json:"Size"`
+	Width             int               `json:"Width"`
+	Height            int               `json:"Height"`
+	IndexNumber       int               `json:"IndexNumber"`
+	ParentIndexNumber int               `json:"ParentIndexNumber"`
+	DateLastSaved     string            `json:"DateLastSaved"`
+	MediaSources      []struct {
+		Size    int64 `json:"Size"`
+		Bitrate int64 `json:"Bitrate"`
+	} `json:"MediaSources"`
+}
+
+func (m hostMediaItem) effectiveSize() int64 {
+	if m.Size > 0 {
+		return m.Size
+	}
+	var best int64
+	for _, ms := range m.MediaSources {
+		if ms.Size > best {
+			best = ms.Size
+		}
+	}
+	return best
+}
+
+func (m hostMediaItem) toMediaItem(libraryID, libraryName, cachedAt string) MediaItem {
+	_, hasPrimary := m.ImageTags["Primary"]
+	providers := m.ProviderIDs
+	if providers == nil {
+		providers = map[string]string{}
+	}
+	return MediaItem{
+		ItemID:            m.ID,
+		Name:              m.Name,
+		Type:              m.Type,
+		HasPoster:         hasPrimary,
+		Path:              m.Path,
+		ProviderIDs:       providers,
+		FileSize:          m.effectiveSize(),
+		Width:             m.Width,
+		Height:            m.Height,
+		IndexNumber:       m.IndexNumber,
+		ParentIndexNumber: m.ParentIndexNumber,
+		SeriesID:          m.SeriesID,
+		SeriesName:        m.SeriesName,
+		LibraryID:         libraryID,
+		LibraryName:       libraryName,
+		DateLastSaved:     m.DateLastSaved,
+		CachedAt:          cachedAt,
+	}
+}
+
+type hostItemsResponse struct {
+	Items            []hostMediaItem `json:"Items"`
+	TotalRecordCount int             `json:"TotalRecordCount"`
+}
+
+// StreamItems 分页流式拉取媒体条目（不含 MediaSources 以降低内存和网络开销）。
+// parentID 为空时全库拉取；非空时只拉取该媒体库。
+func (c *novaClient) StreamItems(ctx context.Context, parentID, itemTypes string, onPage func(items []hostMediaItem, total int) error) error {
+	startIndex := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		q := url.Values{}
+		q.Set("StartIndex", fmt.Sprintf("%d", startIndex))
+		q.Set("Limit", fmt.Sprintf("%d", defaultPageSize))
+		q.Set("Recursive", "true")
+		q.Set("Fields", "Path,ProviderIds,ImageTags,ParentIndexNumber,IndexNumber,SeriesId,SeriesName,DateLastSaved")
+		if itemTypes != "" {
+			q.Set("IncludeItemTypes", itemTypes)
+		}
+		if parentID != "" {
+			q.Set("ParentId", parentID)
+		}
+
+		var resp hostItemsResponse
+		if err := c.getJSON(ctx, "/emby/Items?"+q.Encode(), &resp); err != nil {
+			return err
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		if err := onPage(resp.Items, resp.TotalRecordCount); err != nil {
+			return err
+		}
+		startIndex += len(resp.Items)
+		if resp.TotalRecordCount > 0 && startIndex >= resp.TotalRecordCount {
+			break
+		}
+		if len(resp.Items) < defaultPageSize {
+			break
+		}
+	}
+	return nil
+}
+
+// FetchItemSizes 仅针对指定的一批条目拉取 MediaSources 以获取精准文件大小（用于重复媒体对比）。
+func (c *novaClient) FetchItemSizes(ctx context.Context, itemIDs []string) (map[string]int64, error) {
+	sizes := make(map[string]int64, len(itemIDs))
+	if len(itemIDs) == 0 {
+		return sizes, nil
+	}
+	for i := 0; i < len(itemIDs); i += enrichBatchSize {
+		if err := ctx.Err(); err != nil {
+			return sizes, err
+		}
+		end := i + enrichBatchSize
+		if end > len(itemIDs) {
+			end = len(itemIDs)
+		}
+		batch := make([]string, 0, end-i)
+		for _, id := range itemIDs[i:end] {
+			if validateItemID(id) == nil {
+				batch = append(batch, id)
+			}
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		q := url.Values{}
+		q.Set("Ids", strings.Join(batch, ","))
+		q.Set("Fields", "MediaSources")
+		var resp hostItemsResponse
+		if err := c.getJSON(ctx, "/emby/Items?"+q.Encode(), &resp); err != nil {
+			return sizes, err
+		}
+		for _, it := range resp.Items {
+			if sz := it.effectiveSize(); sz > 0 {
+				sizes[it.ID] = sz
+			}
+		}
+	}
+	return sizes, nil
+}
+
+// DeleteItem 删除宿主媒体条目。
+// 优先使用 RESTful DELETE /emby/Items/{id}，若宿主返回 404/405 再回退 POST /emby/Items/Delete?Ids={id}。
+// 所有凭据均只放 X-Emby-Token 请求头，不放 URL。
+func (c *novaClient) DeleteItem(ctx context.Context, itemID string) error {
+	if err := validateItemID(itemID); err != nil {
+		return err
+	}
+	_, status, _, err := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(itemID))
+	if err == nil {
+		return nil
+	}
+	if status == http.StatusMethodNotAllowed || status == http.StatusNotFound {
+		q := url.Values{}
+		q.Set("Ids", itemID)
+		_, _, _, err2 := c.do(ctx, http.MethodPost, "/emby/Items/Delete?"+q.Encode())
+		if err2 == nil {
+			return nil
+		}
+		return err2
+	}
+	return err
+}
+
+// DeleteVersion 删除重复媒体的指定版本（优先尝试 DeleteVersion，不支持时回退 DeleteItem）。
+func (c *novaClient) DeleteVersion(ctx context.Context, itemID string) error {
+	if err := validateItemID(itemID); err != nil {
+		return err
+	}
+	_, status, _, err := c.do(ctx, http.MethodPost, "/emby/Items/"+url.PathEscape(itemID)+"/DeleteVersion")
+	if err == nil {
+		return nil
+	}
+	if status == http.StatusMethodNotAllowed || status == http.StatusNotFound || status == http.StatusBadRequest {
+		return c.DeleteItem(ctx, itemID)
+	}
+	return err
+}
+
+// RemoteImageInfo 宿主返回的远程封面候选。
+type RemoteImageInfo struct {
+	ProviderName    string  `json:"ProviderName"`
+	URL             string  `json:"Url"`
+	ThumbnailURL    string  `json:"ThumbnailUrl"`
+	Height          int     `json:"Height"`
+	Width           int     `json:"Width"`
+	Language        string  `json:"Language"`
+	Type            string  `json:"Type"`
+	CommunityRating float64 `json:"CommunityRating"`
+}
+
+type remoteImagesResponse struct {
+	Images           []RemoteImageInfo `json:"Images"`
+	TotalRecordCount int               `json:"TotalRecordCount"`
+}
+
+// RemoteImages 查询条目可用的远程封面列表。
+func (c *novaClient) RemoteImages(ctx context.Context, itemID, imageType string) ([]RemoteImageInfo, error) {
+	if err := validateItemID(itemID); err != nil {
+		return nil, err
+	}
+	if imageType == "" {
+		imageType = "Primary"
+	}
+	q := url.Values{}
+	q.Set("Type", imageType)
+	var resp remoteImagesResponse
+	if err := c.getJSON(ctx, "/emby/Items/"+url.PathEscape(itemID)+"/RemoteImages?"+q.Encode(), &resp); err != nil {
+		return nil, err
+	}
+	return resp.Images, nil
+}
+
+// DownloadRemoteImage 让宿主下载并设置远程封面。
+// 严格校验 imageURL 必须为 http/https 并对查询参数做 URL 编码，防止参数注入。
+func (c *novaClient) DownloadRemoteImage(ctx context.Context, itemID, imageType, imageURL, providerName string) error {
+	if err := validateItemID(itemID); err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSpace(imageURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("无效的远程图片地址")
+	}
+	if imageType == "" {
+		imageType = "Primary"
+	}
+	q := url.Values{}
+	q.Set("Type", imageType)
+	q.Set("ImageUrl", u.String())
+	if providerName != "" {
+		q.Set("ProviderName", providerName)
+	}
+	_, _, _, err = c.do(ctx, http.MethodPost, "/emby/Items/"+url.PathEscape(itemID)+"/RemoteImages/Download?"+q.Encode())
+	return err
+}

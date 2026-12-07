@@ -1,0 +1,208 @@
+{
+  "id": "novaforge",
+  "name": "NovaForge",
+  "version": "1.0.0",
+  "protocol": 1,
+  "minServerVersion": "0.17.73",
+  "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测（缺失封面、缺失 TMDB/IMDB 外部 ID）、单条与批量自动补封面、重复媒体检测（电影同库 TMDB 去重、剧集同剧同季同集及多集合并精准识别，支持单/双版本库模式）与智能保留最大版本的预览清理；基于宿主回环接口与本地 SQLite 缓存运行，全路由管理员鉴权与防 SSRF/CSRF 加固。",
+  "author": "殊途",
+  "homepage": "https://github.com/shutu777/novaemby-plugins",
+  "page": {
+    "title": "NovaForge",
+    "path": "/novaforge",
+    "icon": "sparkles"
+  },
+  "entry": {
+    "linux/amd64": "bin/novaforge-linux-amd64",
+    "linux/arm64": "bin/novaforge-linux-arm64"
+  },
+  "events": [
+    "library.scan_finished",
+    "metadata.item_ready",
+    "library.items_deleted",
+    "library.created",
+    "library.updated",
+    "library.deleted"
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/novaforge",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/app.js",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/core.js",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/styles.css",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/api/bootstrap",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/api/sync/status",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/sync",
+      "auth": "admin",
+      "timeoutSec": 60
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/sync/cancel",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/test-connection",
+      "auth": "admin",
+      "timeoutSec": 30
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/analyze/scrape-anomaly",
+      "auth": "admin",
+      "timeoutSec": 60
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/api/scrape-anomalies",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/api/scrape-anomalies/missing-posters",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/scrape-anomalies/find-poster",
+      "auth": "admin",
+      "timeoutSec": 60
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/scrape-anomalies/batch-find-posters",
+      "auth": "admin",
+      "timeoutSec": 300
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/scrape-anomalies/delete",
+      "auth": "admin",
+      "timeoutSec": 300
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/analyze/duplicate-media",
+      "auth": "admin",
+      "timeoutSec": 60
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/api/duplicate-media",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/novaforge/api/duplicate-media/preview",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/duplicate-media/cleanup",
+      "auth": "admin",
+      "timeoutSec": 300
+    },
+    {
+      "method": "POST",
+      "path": "/novaforge/api/cache/clear",
+      "auth": "admin"
+    }
+  ],
+  "config": [
+    {
+      "key": "serverApiKey",
+      "type": "secret",
+      "label": "宿主管理员 API 密钥",
+      "description": "在 NovaEmby 控制台「API 密钥」生成的管理员密钥，仅通过本机回环请求头 X-Emby-Token 校验与拉取媒体库数据；不会写入日志或返回给浏览器。",
+      "required": true
+    },
+    {
+      "key": "serverUrl",
+      "type": "string",
+      "label": "宿主回环地址（可选）",
+      "description": "插件回环访问 NovaEmby 宿主的地址，留空默认 http://127.0.0.1:8096。出于安全策略，仅允许 localhost / 127.0.0.1 / [::1] 回环地址，防止密钥外泄。",
+      "default": "",
+      "maxLength": 200,
+      "placeholder": "http://127.0.0.1:8096"
+    },
+    {
+      "key": "defaultVersionMode",
+      "type": "select",
+      "label": "默认重复媒体判定模式",
+      "description": "单版本库将 2 个及以上条目视为重复；双版本库（如 1080P + 4K 共存）跳过恰好 2 个的组，仅将 3 个及以上视为重复。",
+      "default": "single",
+      "options": [
+        {
+          "value": "single",
+          "label": "单版本库（2+ 重复）"
+        },
+        {
+          "value": "dual",
+          "label": "双版本库（3+ 重复）"
+        }
+      ]
+    },
+    {
+      "key": "autoAnalyzeOnScan",
+      "type": "bool",
+      "label": "扫库完成后自动同步分析",
+      "description": "开启后，收到宿主 library.scan_finished 事件时在后台自动触发一次同步与异常/重复分析（内置防抖冷却，避免频繁重复同步）。",
+      "default": false
+    },
+    {
+      "key": "deleteConcurrency",
+      "type": "int",
+      "label": "批量清理并发数",
+      "description": "执行批量删除重复版本或刮削异常时的最大并发请求数（1–5），默认 3。",
+      "default": 3,
+      "min": 1,
+      "max": 5
+    }
+  ],
+  "memoryLimitMb": 512,
+  "tasks": [
+    {
+      "key": "SyncAndAnalyze",
+      "name": "同步媒体库并检测异常与重复",
+      "description": "全量拉取 NovaEmby 媒体库条目到本地缓存，并重新分析刮削异常与重复媒体。",
+      "defaultEnabled": false,
+      "defaultTriggers": [
+        {
+          "type": "daily",
+          "time": "04:30"
+        }
+      ]
+    }
+  ]
+}

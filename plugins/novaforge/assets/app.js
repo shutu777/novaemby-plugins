@@ -1,0 +1,1171 @@
+"use strict";
+/* NovaForge — 交互逻辑（Bento 总览 / 画廊与表格双模式刮削异常 / 版本对比重复媒体 / 连接维护）。 */
+(function () {
+  const C = window.Core;
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    boot: null,
+    view: "overview",
+    pollTimer: null,
+    scrape: {
+      layout: "grid", // grid | table
+      issue: "all",
+      type: "",
+      library: "",
+      q: "",
+      page: 1,
+      size: 24,
+      data: null,
+    },
+    dup: {
+      mode: "single",
+      type: "",
+      library: "",
+      q: "",
+      page: 1,
+      size: 20,
+      data: null,
+      openGroups: {},
+    },
+    testConn: null,
+    modalCleanup: null,
+  };
+
+  function showError(msg) {
+    const box = $("notice");
+    if (!msg) { box.hidden = true; return; }
+    $("noticeText").textContent = msg;
+    box.hidden = false;
+  }
+
+  function applyTheme(val, persist) {
+    const theme = val === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "dark" ? "#080a10" : "#f4f5f8");
+    $("themeBtn").innerHTML = C.themeIcon(theme === "dark" ? "light" : "dark");
+    $("themeBtn").setAttribute("aria-label", theme === "dark" ? "切换到浅色主题" : "切换到深色主题");
+    if (persist) { try { localStorage.setItem("novaforge.theme", theme); } catch {} }
+  }
+
+  function initTheme() {
+    let saved = "";
+    try { saved = localStorage.getItem("novaforge.theme") || ""; } catch {}
+    if (saved === "dark" || saved === "light") { applyTheme(saved, false); return; }
+    const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    applyTheme(dark ? "dark" : "light", false);
+  }
+
+  function openModal({ title, sub, bodyHTML, footHTML, onMount }) {
+    $("modalTitle").textContent = title || "";
+    $("modalSub").textContent = sub || "";
+    $("modalBody").innerHTML = bodyHTML || "";
+    $("modalFoot").innerHTML = footHTML || "";
+    $("modalBackdrop").hidden = false;
+    C.fillIcons($("modalBackdrop"));
+    if (typeof onMount === "function") {
+      state.modalCleanup = onMount($("modalBody"), $("modalFoot")) || null;
+    }
+  }
+
+  function closeModal() {
+    if (typeof state.modalCleanup === "function") {
+      try { state.modalCleanup(); } catch {}
+      state.modalCleanup = null;
+    }
+    $("modalBackdrop").hidden = true;
+  }
+
+  function renderSyncBanner(sync) {
+    const banner = $("syncBanner");
+    const btn = $("syncBtn");
+    const btnText = $("syncBtnText");
+    if (!sync || !sync.running) {
+      banner.hidden = true;
+      btn.disabled = false;
+      btn.classList.remove("is-spinning");
+      btnText.textContent = "全量巡检";
+      return;
+    }
+    banner.hidden = false;
+    btn.disabled = true;
+    btn.classList.add("is-spinning");
+    btnText.textContent = "巡检中…";
+    const phaseMap = {
+      libraries: "正在读取媒体库列表…",
+      items: sync.currentLibrary ? `正在同步媒体库「${sync.currentLibrary}」…` : "正在分页拉取媒体条目…",
+      analyze: "正在分析刮削异常与重复媒体…",
+    };
+    $("syncBannerTitle").textContent = phaseMap[sync.phase] || "正在同步媒体库…";
+    const processed = C.num(sync.processedItems);
+    const total = C.num(sync.totalEstimate);
+    $("syncBannerMeta").textContent = total > 0
+      ? `${C.formatCount(processed)} / ${C.formatCount(total)}`
+      : `已处理 ${C.formatCount(processed)} 条`;
+    let pct = 14;
+    if (sync.phase === "analyze") pct = 92;
+    else if (total > 0) pct = Math.max(8, Math.min(86, Math.round((processed / total) * 86)));
+    $("syncProgress").style.width = `${pct}%`;
+  }
+
+  function startSyncPolling() {
+    if (state.pollTimer) return;
+    state.pollTimer = setInterval(async () => {
+      try {
+        const res = await C.api("./api/sync/status");
+        if (state.boot) {
+          state.boot.sync = res.sync;
+          state.boot.cache = res.cache;
+        }
+        renderSyncBanner(res.sync);
+        if (!res.sync || !res.sync.running) {
+          stopSyncPolling();
+          if (res.sync && res.sync.phase === "error" && res.sync.lastError) {
+            showError("同步失败：" + res.sync.lastError);
+          } else {
+            C.toast("全量同步与巡检已完成");
+          }
+          await loadBootstrap(true);
+          await renderView();
+        }
+      } catch {
+        stopSyncPolling();
+      }
+    }, 1500);
+  }
+
+  function stopSyncPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  async function triggerSync(analyze) {
+    showError("");
+    try {
+      const res = await C.api("./api/sync", { method: "POST", body: { analyze } });
+      renderSyncBanner(res.sync);
+      startSyncPolling();
+      C.toast(analyze ? "已启动后台全量同步与巡检" : "已启动后台媒体库同步");
+    } catch (e) {
+      showError(e.message);
+    }
+  }
+
+  async function loadBootstrap(force) {
+    if (state.boot && !force) return state.boot;
+    const boot = await C.api("./api/bootstrap");
+    state.boot = boot;
+    const savedMode = localStorage.getItem("novaforge.dupMode");
+    if (savedMode === "single" || savedMode === "dual") {
+      state.dup.mode = savedMode;
+    } else if (boot.config && boot.config.defaultVersionMode) {
+      state.dup.mode = boot.config.defaultVersionMode;
+    }
+    const savedLayout = localStorage.getItem("novaforge.scrapeLayout");
+    if (savedLayout === "grid" || savedLayout === "table") state.scrape.layout = savedLayout;
+
+    renderChrome(boot);
+    renderSyncBanner(boot.sync);
+    if (boot.sync && boot.sync.running) startSyncPolling();
+    return boot;
+  }
+
+  function renderChrome(boot) {
+    $("cacheCount").textContent = C.formatCount(boot.cache ? boot.cache.totalItems : 0);
+    $("versionLine").textContent = "v" + (boot.version || "1.0.0");
+    $("zoneLine").textContent = boot.timeZone || "UTC";
+    $("footNote").textContent = boot.cache && boot.cache.lastSyncAt
+      ? `最近同步 ${boot.cache.lastSyncAt} · 纯 NovaEmby 回环接口`
+      : "纯 NovaEmby 回环接口 · 全路由管理员鉴权与 CSRF 保护";
+
+    const sc = boot.scrapeSummary ? C.num(boot.scrapeSummary.total) : 0;
+    const bs = $("badgeScrape");
+    bs.textContent = sc > 999 ? "999+" : String(sc);
+    bs.hidden = sc === 0;
+
+    const dupSum = state.dup.mode === "dual" ? boot.dupDual : boot.dupSingle;
+    const dc = dupSum ? C.num(dupSum.totalGroups) : 0;
+    const bd = $("badgeDup");
+    bd.textContent = dc > 999 ? "999+" : String(dc);
+    bd.hidden = dc === 0;
+  }
+
+  function setView(view) {
+    state.view = view;
+    document.querySelectorAll("#nav .nav-tab").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.view === view);
+    });
+    renderView();
+  }
+
+  async function renderView() {
+    showError("");
+    try {
+      await loadBootstrap(false);
+      if (state.view === "overview") renderOverview();
+      else if (state.view === "scrape") await renderScrapeView();
+      else if (state.view === "duplicates") await renderDuplicateView();
+      else if (state.view === "settings") renderSettingsView();
+    } catch (e) {
+      showError(e.message);
+    }
+  }
+
+  // ───── 视图 1：Bento 总览 ─────
+
+  function renderOverview() {
+    const b = state.boot;
+    const cfg = b.config || {};
+    const cache = b.cache || {};
+    const sc = b.scrapeSummary || {};
+    const dup = state.dup.mode === "dual" ? (b.dupDual || {}) : (b.dupSingle || {});
+    const libs = cache.libraries || [];
+    const total = C.num(cache.totalItems);
+    const movies = C.num(cache.movieCount);
+    const series = C.num(cache.seriesCount);
+    const episodes = C.num(cache.episodeCount);
+    const anomalyTotal = C.num(sc.total);
+    const dupDeletable = C.num(dup.deletableCount);
+
+    let healthScore = 100;
+    let healthLabel = "尚未巡检";
+    let healthHeadline = "准备开始首次媒体库质量巡检";
+    let healthDesc = "点击右上角「全量巡检」，NovaForge 将通过回环接口流式建立本地索引并检测刮削异常与重复版本。";
+    if (total > 0) {
+      const denom = Math.max(1, movies + series + episodes);
+      const issueRatio = (anomalyTotal * 3 + dupDeletable) / denom;
+      healthScore = Math.max(0, Math.min(100, Math.round(100 - Math.min(100, issueRatio * 100 * 8))));
+      if (anomalyTotal === 0 && dupDeletable === 0) {
+        healthScore = 100;
+        healthLabel = "状态极佳";
+        healthHeadline = "媒体库整洁有序，未发现异常或冗余";
+        healthDesc = `已索引 ${C.formatCount(total)} 条媒体，所有电影与剧集均拥有完整封面与外部 ID，且无重复版本。`;
+      } else if (healthScore >= 85) {
+        healthLabel = "整体良好";
+        healthHeadline = `发现 ${C.formatCount(anomalyTotal)} 处刮削异常与 ${C.formatCount(dup.totalGroups)} 组重复`;
+        healthDesc = `建议优先补全 ${C.formatCount(sc.missingPoster)} 个缺失封面，并预览清理约 ${C.formatSize(dup.reclaimableBytes)} 冗余空间。`;
+      } else {
+        healthLabel = "建议治理";
+        healthHeadline = `媒体库有 ${C.formatCount(anomalyTotal + dupDeletable)} 项待处理问题`;
+        healthDesc = `包含 ${C.formatCount(anomalyTotal)} 条刮削异常与 ${C.formatCount(dupDeletable)} 个可清理重复版本，可一键分批修复。`;
+      }
+    }
+
+    let banners = "";
+    if (!cfg.apiKeyConfigured) {
+      banners += `<div class="callout tone-amber">
+        <div class="callout-left">
+          <span class="callout-ico">${C.icon("shield")}</span>
+          <div>
+            <strong>请先配置宿主管理员 API 密钥</strong>
+            <p>前往 NovaEmby 插件设置填写 <code>serverApiKey</code>。密钥仅通过本机回环请求头传输，绝不写入日志或返回前端。</p>
+          </div>
+        </div>
+        <button type="button" class="btn small" data-goto="settings">查看连接状态</button>
+      </div>`;
+    } else if (b.sync && b.sync.dirtySinceEvent && total > 0) {
+      banners += `<div class="callout tone-accent">
+        <div class="callout-left">
+          <span class="callout-ico">${C.icon("sync")}</span>
+          <div>
+            <strong>检测到媒体库有近期入库或扫库变更</strong>
+            <p>重新执行一次全量巡检，确保刮削异常与重复媒体分析结果与最新媒体库保持一致。</p>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary small" id="bannerSyncBtn">立即巡检</button>
+      </div>`;
+    }
+
+    const pctM = total ? ((movies / total) * 100).toFixed(1) : "0.0";
+    const pctS = total ? ((series / total) * 100).toFixed(1) : "0.0";
+    const pctE = total ? ((episodes / total) * 100).toFixed(1) : "0.0";
+    const maxLib = Math.max(1, ...libs.map((l) => C.num(l.total)));
+
+    const libRows = libs.length ? libs.slice(0, 10).map((l) => {
+      const w = Math.max(3, Math.round((C.num(l.total) / maxLib) * 100));
+      const gotoView = l.anomalyCount > 0 ? "scrape" : l.dupGroups > 0 ? "duplicates" : "scrape";
+      return `<div class="lib-row" data-lib-jump="${C.esc(l.name)}" data-lib-view="${gotoView}" title="点击筛选该媒体库">
+        <div class="lib-row-head">
+          <span class="lib-name">${C.esc(l.name)}</span>
+          <span class="lib-badges">
+            ${l.anomalyCount > 0 ? `<span class="chip tone-rose">${C.formatCount(l.anomalyCount)} 异常</span>` : ""}
+            ${l.dupGroups > 0 ? `<span class="chip tone-amber">${C.formatCount(l.dupGroups)} 重复</span>` : ""}
+            <span class="tabular" style="font-size:12px;color:var(--muted);">${C.formatCount(l.total)}</span>
+          </span>
+        </div>
+        <div class="lib-bar"><i style="width:${w}%"></i></div>
+      </div>`;
+    }).join("") : C.empty("暂无媒体库分布", "执行首次全量巡检后，可在此查看并一键筛选各媒体库。");
+
+    const logs = b.logs || [];
+    const modLabels = { sync: "全量同步", scrape_anomaly: "刮削异常", duplicate_media: "重复媒体" };
+    const logHTML = logs.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>完成时间</th><th>任务模块</th><th>状态</th><th>扫描规模</th><th>检出数</th><th>摘要</th></tr></thead>
+      <tbody>${logs.slice(0, 8).map((l) => `<tr>
+        <td><code class="tabular">${C.esc(l.finishedAt)}</code></td>
+        <td><strong>${C.esc(modLabels[l.module] || l.module)}</strong></td>
+        <td><span class="chip ${l.status === "ok" ? "tone-emerald" : "tone-rose"}">${l.status === "ok" ? "正常" : "失败"}</span></td>
+        <td class="tabular">${C.formatCount(l.totalScanned)}</td>
+        <td class="tabular">${C.formatCount(l.anomalyCount)}</td>
+        <td style="color:var(--text-2);">${C.esc(l.message)}</td>
+      </tr>`).join("")}</tbody>
+    </table></div>` : C.empty("暂无巡检历史", "每次同步与分析任务将在此自动留痕。");
+
+    $("view").innerHTML = `<div class="stack">
+      ${banners}
+      <div class="hero-bento">
+        <section class="card health-card">
+          ${C.healthGauge(healthScore, healthLabel)}
+          <div class="health-copy">
+            <span class="health-eyebrow">${C.icon("sparkles", 14)}<span>NovaForge 质量驾驶舱</span></span>
+            <h1>${C.esc(healthHeadline)}</h1>
+            <p>${C.esc(healthDesc)}</p>
+            <div class="health-actions">
+              <button type="button" class="btn btn-primary" data-goto="scrape">${C.icon("alert", 14)}<span>处理刮削异常</span></button>
+              <button type="button" class="btn" data-goto="duplicates">${C.icon("copy", 14)}<span>治理重复媒体</span></button>
+            </div>
+          </div>
+        </section>
+
+        <div class="metrics-grid">
+          <div class="metric-tile">
+            <div class="metric-top"><span>本地索引总量</span><span class="metric-ico tone-accent">${C.icon("database", 16)}</span></div>
+            <div class="metric-val tabular">${C.formatCount(total)}</div>
+            <div class="metric-foot">电影 ${C.formatCount(movies)} · 剧集 ${C.formatCount(series)} · 单集 ${C.formatCount(episodes)}</div>
+          </div>
+          <div class="metric-tile is-clickable" data-goto="scrape">
+            <div class="metric-top"><span>刮削异常条目</span><span class="metric-ico tone-rose">${C.icon("alert", 16)}</span></div>
+            <div class="metric-val tabular">${C.formatCount(anomalyTotal)}</div>
+            <div class="metric-foot">缺封面 ${C.formatCount(sc.missingPoster)} · 缺外部 ID ${C.formatCount(sc.missingProvider)}</div>
+          </div>
+          <div class="metric-tile is-clickable" data-goto="duplicates">
+            <div class="metric-top"><span>重复媒体组（${state.dup.mode === "dual" ? "双版本" : "单版本"}）</span><span class="metric-ico tone-amber">${C.icon("copy", 16)}</span></div>
+            <div class="metric-val tabular">${C.formatCount(dup.totalGroups)}</div>
+            <div class="metric-foot">涉及 ${C.formatCount(dup.totalItems)} 条 · 可精简 ${C.formatCount(dupDeletable)} 条</div>
+          </div>
+          <div class="metric-tile is-clickable" data-goto="duplicates">
+            <div class="metric-top"><span>预计可释放空间</span><span class="metric-ico tone-emerald">${C.icon("harddrive", 16)}</span></div>
+            <div class="metric-val tabular">${C.esc(C.formatSize(dup.reclaimableBytes))}</div>
+            <div class="metric-foot">每组保留体积最大版本</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="insights-grid">
+        <section class="card">
+          <div class="card-head">
+            <div><h2 class="card-title">媒体库构成</h2><p class="card-sub">本地 SQLite 索引的三大媒体类型占比</p></div>
+          </div>
+          <div class="comp-bar" aria-label="媒体构成比例">
+            <span class="comp-seg" style="width:${pctM}%;background:var(--accent)"></span>
+            <span class="comp-seg" style="width:${pctS}%;background:var(--emerald)"></span>
+            <span class="comp-seg" style="width:${pctE}%;background:var(--violet)"></span>
+          </div>
+          <div class="comp-list">
+            <div class="comp-item">
+              <span class="comp-left"><span class="comp-dot" style="background:var(--accent)"></span><span>电影 Movie</span></span>
+              <span class="comp-right"><strong class="tabular">${C.formatCount(movies)}</strong><span class="tabular">${pctM}%</span></span>
+            </div>
+            <div class="comp-item">
+              <span class="comp-left"><span class="comp-dot" style="background:var(--emerald)"></span><span>剧集 Series</span></span>
+              <span class="comp-right"><strong class="tabular">${C.formatCount(series)}</strong><span class="tabular">${pctS}%</span></span>
+            </div>
+            <div class="comp-item">
+              <span class="comp-left"><span class="comp-dot" style="background:var(--violet)"></span><span>单集 Episode</span></span>
+              <span class="comp-right"><strong class="tabular">${C.formatCount(episodes)}</strong><span class="tabular">${pctE}%</span></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div><h2 class="card-title">媒体库健康矩阵</h2><p class="card-sub">点击任意媒体库即可直达对应筛选列表</p></div>
+          </div>
+          <div class="lib-matrix">${libRows}</div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <div><h2 class="card-title">巡检执行日志</h2><p class="card-sub">最近同步、刮削异常与重复媒体分析记录</p></div>
+        </div>
+        ${logHTML}
+      </section>
+    </div>`;
+
+    $("view").querySelectorAll("[data-goto]").forEach((el) => {
+      el.addEventListener("click", () => setView(el.dataset.goto));
+    });
+    $("view").querySelectorAll("[data-lib-jump]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const lib = el.dataset.libJump;
+        const target = el.dataset.libView;
+        if (target === "duplicates") {
+          state.dup.library = lib;
+          state.dup.page = 1;
+        } else {
+          state.scrape.library = lib;
+          state.scrape.page = 1;
+        }
+        setView(target);
+      });
+    });
+    if ($("bannerSyncBtn")) $("bannerSyncBtn").addEventListener("click", () => triggerSync(true));
+  }
+
+  // ───── 视图 2：刮削异常（画廊 + 明细双模式） ─────
+
+  async function renderScrapeView() {
+    const activeEl = document.activeElement;
+    const keepFocus = activeEl && activeEl.id === "scSearch";
+    const selPos = keepFocus ? activeEl.selectionStart : null;
+
+    const f = state.scrape;
+    const qs = new URLSearchParams({
+      issue: f.issue, type: f.type, library: f.library, q: f.q, page: String(f.page), size: String(f.size),
+    });
+    const data = await C.api(`./api/scrape-anomalies?${qs.toString()}`);
+    f.data = data;
+    f.page = data.page || 1;
+    const libs = (state.boot && state.boot.cache && state.boot.cache.libraries) || [];
+    const sum = data.summary || {};
+    const items = data.items || [];
+
+    const libOptions = `<option value="">全部媒体库</option>` + libs.map((l) =>
+      `<option value="${C.esc(l.name)}"${f.library === l.name ? " selected" : ""}>${C.esc(l.name)}</option>`
+    ).join("");
+
+    let contentHTML = "";
+    if (!items.length) {
+      contentHTML = C.empty(
+        sum.total > 0 ? "当前筛选条件下暂无结果" : "媒体库刮削完整，未发现异常",
+        sum.total > 0 ? "试试切换筛选标签或清空关键词。" : "可点击「重新分析」或右上角「全量巡检」刷新检测。"
+      );
+    } else if (f.layout === "grid") {
+      contentHTML = `<div class="poster-grid">${items.map((it) => {
+        const imgURL = !it.missingPoster ? C.posterURL(it.itemId, 360) : "";
+        return `<article class="media-card">
+          <div class="media-cover ${it.missingPoster ? "is-missing" : ""}">
+            ${imgURL ? `<img src="${imgURL}" alt="" loading="lazy" decoding="async" data-poster>` : ""}
+            <div class="cover-placeholder">
+              ${C.icon(it.missingPoster ? "image" : "sparkles", 24)}
+              <span>${it.missingPoster ? "缺失主封面" : C.esc(it.name.slice(0, 10))}</span>
+            </div>
+            <div class="cover-badges">
+              ${it.missingPoster ? `<span class="chip tone-rose">缺封面</span>` : ""}
+              ${it.missingProvider ? `<span class="chip tone-amber">缺外部 ID</span>` : ""}
+            </div>
+            <span class="cover-type chip tone-${C.typeTone(it.type)}">${C.esc(C.typeLabel(it.type))}</span>
+          </div>
+          <div class="media-body">
+            <div class="media-title" data-copy="${C.esc(it.name)}" title="点击复制名称">${C.esc(it.name)}</div>
+            <div class="media-meta">
+              <span>${C.esc(it.libraryName || "未分组")}</span>
+              <span>·</span>
+              <span class="tabular">#${C.esc(it.itemId)}</span>
+            </div>
+            <div class="media-path" data-copy="${C.esc(it.path)}" title="${C.esc(it.path)}">${C.esc(it.path || "—")}</div>
+            <div class="media-foot">
+              ${it.missingPoster
+                ? `<button type="button" class="btn btn-emerald small" data-find-poster="${C.esc(it.itemId)}">${C.icon("image", 14)}<span>自动补封面</span></button>`
+                : `<span style="font-size:11.5px;color:var(--muted);">已有主封面</span>`
+              }
+              <a class="btn btn-ghost small" href="${C.novaItemURL(it.itemId)}" target="_blank" rel="noopener noreferrer">${C.icon("external", 14)}<span>Nova</span></a>
+            </div>
+          </div>
+        </article>`;
+      }).join("")}</div>`;
+    } else {
+      contentHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>媒体条目</th><th>类型</th><th>媒体库</th><th>异常项</th><th>文件路径</th><th>操作</th></tr></thead>
+        <tbody>${items.map((it) => `<tr>
+          <td>
+            <div class="item-cell">
+              ${C.thumbArt(it.itemId, it.name, !it.missingPoster)}
+              <div>
+                <div class="item-name" data-copy="${C.esc(it.name)}">${C.esc(it.name)}</div>
+                <div class="item-id">#${C.esc(it.itemId)}</div>
+              </div>
+            </div>
+          </td>
+          <td><span class="chip tone-${C.typeTone(it.type)}">${C.esc(C.typeLabel(it.type))}</span></td>
+          <td><span class="chip">${C.esc(it.libraryName || "未分组")}</span></td>
+          <td>
+            ${it.missingPoster ? `<span class="chip tone-rose">缺封面</span> ` : ""}
+            ${it.missingProvider ? `<span class="chip tone-amber">缺外部 ID</span>` : ""}
+          </td>
+          <td><div class="path-cell" data-copy="${C.esc(it.path)}">${C.esc(it.path || "—")}</div></td>
+          <td>
+            <div class="row-actions">
+              ${it.missingPoster ? `<button type="button" class="btn btn-emerald small" data-find-poster="${C.esc(it.itemId)}">${C.icon("image", 14)}<span>补封面</span></button>` : ""}
+              <a class="btn btn-ghost small" href="${C.novaItemURL(it.itemId)}" target="_blank" rel="noopener noreferrer">${C.icon("external", 14)}<span>Nova</span></a>
+            </div>
+          </td>
+        </tr>`).join("")}</tbody>
+      </table></div>`;
+    }
+
+    const pagerHTML = data.pages > 1 ? `<div class="pager">
+      <button type="button" class="btn small" id="scPrev" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+      <span class="tabular">第 ${data.page} / ${data.pages} 页 · 共 ${C.formatCount(data.total)} 条</span>
+      <button type="button" class="btn small" id="scNext" ${data.page >= data.pages ? "disabled" : ""}>下一页</button>
+    </div>` : "";
+
+    $("view").innerHTML = `<div class="stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">刮削异常审计</h2>
+            <p class="card-sub">共 ${C.formatCount(sum.total)} 条异常 · 缺封面 ${C.formatCount(sum.missingPoster)} · 缺外部 ID ${C.formatCount(sum.missingProvider)} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn small" id="btnReanalyzeScrape">${C.icon("play", 14)}<span>重新分析</span></button>
+            ${C.num(sum.missingPoster) > 0 ? `<button type="button" class="btn btn-emerald small" id="btnBatchPoster">${C.icon("image", 14)}<span>批量补封面</span></button>` : ""}
+            ${items.length > 0 ? `<button type="button" class="btn btn-danger-soft small" id="btnBatchDelScrape">${C.icon("trash", 14)}<span>批量删除</span></button>` : ""}
+          </div>
+        </div>
+
+        <div class="toolbar-bar">
+          <div class="toolbar-group">
+            <div class="segmented" id="scIssueSeg">
+              <button type="button" data-val="all" class="${f.issue === "all" ? "is-active" : ""}">全部 ${C.formatCount(sum.total)}</button>
+              <button type="button" data-val="poster" class="${f.issue === "poster" ? "is-active" : ""}">缺封面 ${C.formatCount(sum.missingPoster)}</button>
+              <button type="button" data-val="provider" class="${f.issue === "provider" ? "is-active" : ""}">缺外部 ID ${C.formatCount(sum.missingProvider)}</button>
+              <button type="button" data-val="both" class="${f.issue === "both" ? "is-active" : ""}">两者都缺 ${C.formatCount(sum.bothMissing)}</button>
+            </div>
+            <select id="scTypeSel" aria-label="媒体类型">
+              <option value="">全部类型</option>
+              <option value="Movie"${f.type === "Movie" ? " selected" : ""}>电影</option>
+              <option value="Series"${f.type === "Series" ? " selected" : ""}>剧集</option>
+            </select>
+            <select id="scLibSel" aria-label="媒体库">${libOptions}</select>
+          </div>
+          <div class="toolbar-group">
+            <label class="search-box">
+              ${C.icon("search", 14)}
+              <input type="search" id="scSearch" value="${C.esc(f.q)}" placeholder="搜索片名或路径…">
+            </label>
+            <div class="segmented" id="scLayoutSeg" aria-label="视图切换">
+              <button type="button" data-layout="grid" class="${f.layout === "grid" ? "is-active" : ""}" title="画廊卡片">${C.icon("grid", 14)}</button>
+              <button type="button" data-layout="table" class="${f.layout === "table" ? "is-active" : ""}" title="明细表格">${C.icon("list", 14)}</button>
+            </div>
+          </div>
+        </div>
+
+        ${contentHTML}
+        ${pagerHTML}
+      </section>
+    </div>`;
+
+    C.bindPosters($("view"));
+    bindCopyHandlers($("view"));
+    if (keepFocus && $("scSearch")) {
+      $("scSearch").focus();
+      if (selPos != null) $("scSearch").setSelectionRange(selPos, selPos);
+    }
+
+    $("scIssueSeg").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => { f.issue = btn.dataset.val; f.page = 1; renderScrapeView(); });
+    });
+    $("scLayoutSeg").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        f.layout = btn.dataset.layout;
+        try { localStorage.setItem("novaforge.scrapeLayout", f.layout); } catch {}
+        renderScrapeView();
+      });
+    });
+    $("scTypeSel").addEventListener("change", (e) => { f.type = e.target.value; f.page = 1; renderScrapeView(); });
+    $("scLibSel").addEventListener("change", (e) => { f.library = e.target.value; f.page = 1; renderScrapeView(); });
+    let stimer = null;
+    $("scSearch").addEventListener("input", (e) => {
+      clearTimeout(stimer);
+      stimer = setTimeout(() => { f.q = e.target.value.trim(); f.page = 1; renderScrapeView(); }, 300);
+    });
+    if ($("scPrev")) $("scPrev").addEventListener("click", () => { f.page--; renderScrapeView(); });
+    if ($("scNext")) $("scNext").addEventListener("click", () => { f.page++; renderScrapeView(); });
+
+    $("btnReanalyzeScrape").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await C.api("./api/analyze/scrape-anomaly", { method: "POST" });
+        C.toast(`分析完成：扫描 ${C.formatCount(res.result.totalScanned)} 条，发现 ${C.formatCount(res.result.anomalyCount)} 条异常`);
+        await loadBootstrap(true);
+        await renderScrapeView();
+      } catch (err) { showError(err.message); } finally { btn.disabled = false; }
+    });
+
+    $("view").querySelectorAll("[data-find-poster]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.findPoster;
+        btn.disabled = true;
+        try {
+          const res = await C.api("./api/scrape-anomalies/find-poster", { method: "POST", body: { itemId: id } });
+          C.toast(`已成功补全封面（来源：${res.providerName || "远程元数据"}）`);
+          await loadBootstrap(true);
+          await renderScrapeView();
+        } catch (err) {
+          C.toast(err.message);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    if ($("btnBatchPoster")) $("btnBatchPoster").addEventListener("click", openBatchPosterModal);
+    if ($("btnBatchDelScrape")) $("btnBatchDelScrape").addEventListener("click", () => openBatchDeleteScrapeModal(items));
+  }
+
+  async function openBatchPosterModal() {
+    openModal({
+      title: "批量查找并设置封面",
+      sub: "自动向 NovaEmby 请求远程候选海报并应用第一张可用图片",
+      bodyHTML: `<div class="empty">正在加载缺封面列表…</div>`,
+      footHTML: `<button type="button" class="btn" id="mCancel">关闭</button>`,
+      onMount: (_, foot) => { foot.querySelector("#mCancel").addEventListener("click", closeModal); },
+    });
+    try {
+      const res = await C.api("./api/scrape-anomalies/missing-posters");
+      const list = (res.items || []).slice(0, 200);
+      if (!list.length) { $("modalBody").innerHTML = C.empty("暂无需要补封面的条目", ""); return; }
+      const selected = new Set(list.map((i) => i.itemId));
+      const renderList = () => {
+        $("modalBody").innerHTML = `
+          <div class="modal-toolbar">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
+              <input type="checkbox" id="mpAll" ${selected.size === list.length ? "checked" : ""}>
+              <span>全选（共 ${list.length} 条，单次上限 200 条）</span>
+            </label>
+            <span class="chip tone-emerald">已选 ${selected.size} 项</span>
+          </div>
+          ${list.map((it) => `<label class="check-row ${selected.has(it.itemId) ? "is-add" : ""}">
+            <input type="checkbox" data-mp="${C.esc(it.itemId)}" ${selected.has(it.itemId) ? "checked" : ""}>
+            <div class="check-main">
+              <div class="check-name">${C.esc(it.name)}</div>
+              <div class="check-path">${C.esc(it.path)}</div>
+            </div>
+            <span class="chip tone-${C.typeTone(it.type)}">${C.esc(C.typeLabel(it.type))}</span>
+          </label>`).join("")}
+        `;
+        $("modalFoot").innerHTML = `
+          <span style="font-size:12px;color:var(--muted);">安全操作：仅下载远程封面，不改动任何媒体文件</span>
+          <div class="row-actions">
+            <button type="button" class="btn" id="mpCancel">取消</button>
+            <button type="button" class="btn btn-primary" id="mpRun" ${selected.size === 0 ? "disabled" : ""}>开始补封面 (${selected.size})</button>
+          </div>
+        `;
+        $("mpAll").addEventListener("change", (e) => {
+          if (e.target.checked) list.forEach((i) => selected.add(i.itemId)); else selected.clear();
+          renderList();
+        });
+        $("modalBody").querySelectorAll("[data-mp]").forEach((cb) => {
+          cb.addEventListener("change", (e) => {
+            if (e.target.checked) selected.add(cb.dataset.mp); else selected.delete(cb.dataset.mp);
+            renderList();
+          });
+        });
+        $("mpCancel").addEventListener("click", closeModal);
+        $("mpRun").addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true; btn.textContent = "正在补封面…";
+          try {
+            const out = await C.api("./api/scrape-anomalies/batch-find-posters", { method: "POST", body: { items: Array.from(selected) } });
+            closeModal();
+            C.toast(`批量补封面完成：成功 ${out.successCount}，无图 ${out.noImageCount}，失败 ${out.failedCount}`);
+            await loadBootstrap(true);
+            await renderScrapeView();
+          } catch (err) {
+            C.toast(err.message);
+            btn.disabled = false; btn.textContent = `开始补封面 (${selected.size})`;
+          }
+        });
+      };
+      renderList();
+    } catch (e) {
+      $("modalBody").innerHTML = C.empty("加载失败", e.message);
+    }
+  }
+
+  function openBatchDeleteScrapeModal(items) {
+    const selected = new Set(items.map((i) => i.itemId));
+    openModal({
+      title: "批量删除刮削异常条目",
+      sub: "将从 NovaEmby 永久删除所选异常条目（后端白名单校验，并写入宿主活动审计日志）",
+      bodyHTML: "",
+      footHTML: "",
+    });
+    const renderList = () => {
+      $("modalBody").innerHTML = `
+        <div class="modal-toolbar">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
+            <input type="checkbox" id="mdAll" ${selected.size === items.length ? "checked" : ""}>
+            <span>全选当前页（${items.length} 条）</span>
+          </label>
+          <span class="chip tone-rose">待删除 ${selected.size} 项</span>
+        </div>
+        ${items.map((it) => `<label class="check-row ${selected.has(it.itemId) ? "is-del" : ""}">
+          <input type="checkbox" data-md="${C.esc(it.itemId)}" ${selected.has(it.itemId) ? "checked" : ""}>
+          <div class="check-main">
+            <div class="check-name">${C.esc(it.name)}</div>
+            <div class="check-path">${C.esc(it.path)}</div>
+          </div>
+          ${it.missingPoster ? `<span class="chip tone-rose">缺封面</span>` : ""}
+          ${it.missingProvider ? `<span class="chip tone-amber">缺外部 ID</span>` : ""}
+        </label>`).join("")}
+      `;
+      $("modalFoot").innerHTML = `
+        <span style="font-size:12px;color:var(--rose);">高危操作：请确认所选条目可永久移除</span>
+        <div class="row-actions">
+          <button type="button" class="btn" id="mdCancel">取消</button>
+          <button type="button" class="btn btn-danger" id="mdRun" ${selected.size === 0 ? "disabled" : ""}>确认永久删除 (${selected.size})</button>
+        </div>
+      `;
+      $("mdAll").addEventListener("change", (e) => {
+        if (e.target.checked) items.forEach((i) => selected.add(i.itemId)); else selected.clear();
+        renderList();
+      });
+      $("modalBody").querySelectorAll("[data-md]").forEach((cb) => {
+        cb.addEventListener("change", (e) => {
+          if (e.target.checked) selected.add(cb.dataset.md); else selected.delete(cb.dataset.md);
+          renderList();
+        });
+      });
+      $("mdCancel").addEventListener("click", closeModal);
+      $("mdRun").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true; btn.textContent = "删除中…";
+        try {
+          const out = await C.api("./api/scrape-anomalies/delete", { method: "POST", body: { items: Array.from(selected), confirm: true } });
+          closeModal();
+          C.toast(`删除完成：成功 ${out.deletedCount} 个${out.failedCount ? `，失败 ${out.failedCount} 个` : ""}`);
+          await loadBootstrap(true);
+          await renderScrapeView();
+        } catch (err) {
+          C.toast(err.message);
+          btn.disabled = false; btn.textContent = `确认永久删除 (${selected.size})`;
+        }
+      });
+    };
+    renderList();
+  }
+
+  // ───── 视图 3：重复媒体（版本体积可视化对比卡片） ─────
+
+  async function renderDuplicateView() {
+    const activeEl = document.activeElement;
+    const keepFocus = activeEl && activeEl.id === "dpSearch";
+    const selPos = keepFocus ? activeEl.selectionStart : null;
+
+    const f = state.dup;
+    const minCount = f.mode === "dual" ? 3 : 2;
+    const qs = new URLSearchParams({
+      minCount: String(minCount), type: f.type, library: f.library, q: f.q, page: String(f.page), size: String(f.size),
+    });
+    const data = await C.api(`./api/duplicate-media?${qs.toString()}`);
+    f.data = data;
+    f.page = data.page || 1;
+    const libs = (state.boot && state.boot.cache && state.boot.cache.libraries) || [];
+    const sum = data.summary || {};
+    const groups = data.groups || [];
+
+    const libOptions = `<option value="">全部媒体库</option>` + libs.map((l) =>
+      `<option value="${C.esc(l.name)}"${f.library === l.name ? " selected" : ""}>${C.esc(l.name)}</option>`
+    ).join("");
+
+    const listHTML = groups.length ? `<div class="dup-list">${groups.map((g, gIdx) => {
+      const open = f.openGroups[g.groupKey] !== undefined ? !!f.openGroups[g.groupKey] : gIdx === 0;
+      const maxSz = Math.max(1, ...(g.items || []).map((it) => C.num(it.fileSize)));
+      const rows = (g.items || []).map((it, idx) => {
+        const keep = idx === 0;
+        const pct = C.num(it.fileSize) > 0 ? Math.max(8, Math.round((C.num(it.fileSize) / maxSz) * 100)) : (keep ? 100 : 40);
+        const res = C.resLabel(it.width, it.height);
+        return `<div class="ver-row ${keep ? "is-keep" : ""}">
+          <div style="display:flex;align-items:center;gap:5px;">
+            <span class="chip ${keep ? "tone-emerald" : "tone-rose"}">${keep ? "推荐保留" : "冗余版本"}</span>
+            ${res ? `<span class="chip tone-accent">${C.esc(res)}</span>` : ""}
+          </div>
+          <div class="ver-info">
+            <div class="ver-name" data-copy="${C.esc(it.name)}" title="点击复制名称">${C.esc(it.name)}</div>
+            <div class="ver-path" data-copy="${C.esc(it.path)}" title="点击复制路径">${C.esc(it.path || "—")}</div>
+          </div>
+          <div class="ver-size">
+            <strong class="tabular">${C.esc(C.formatSize(it.fileSize))}</strong>
+            <div class="size-bar"><i style="width:${pct}%"></i></div>
+          </div>
+          <a class="btn btn-ghost small" href="${C.novaItemURL(it.itemId)}" target="_blank" rel="noopener noreferrer">${C.icon("external", 14)}<span>Nova</span></a>
+        </div>`;
+      }).join("");
+
+      return `<div class="dup-card ${open ? "is-open" : ""}" data-group="${C.esc(g.groupKey)}">
+        <button type="button" class="dup-head">
+          <span class="dup-chev">${C.icon("chevron", 16)}</span>
+          <span class="chip tone-amber tabular">${g.count} 个版本</span>
+          <span class="chip tone-${C.typeTone(g.mediaType)}">${C.esc(C.typeLabel(g.mediaType))}</span>
+          ${g.libraryName ? `<span class="chip">${C.esc(g.libraryName)}</span>` : ""}
+          <span class="dup-title" title="${C.esc(g.groupName)}">${C.esc(g.groupName)}</span>
+          ${g.freedSize > 0 ? `<span class="dup-reclaim tabular">可释放 ${C.esc(C.formatSize(g.freedSize))}</span>` : ""}
+        </button>
+        <div class="dup-body" ${open ? "" : "hidden"}>${rows}</div>
+      </div>`;
+    }).join("")}</div>` : C.empty(
+      "当前模式下未发现重复媒体",
+      f.mode === "dual" ? "双版本模式跳过恰好 2 个的组，可切换单版本模式查看全部 2+ 重复。" : "可点击「重新分析」或右上角「全量巡检」更新结果。"
+    );
+
+    const pagerHTML = data.pages > 1 ? `<div class="pager">
+      <button type="button" class="btn small" id="dpPrev" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+      <span class="tabular">第 ${data.page} / ${data.pages} 页 · 共 ${C.formatCount(data.totalGroups)} 组</span>
+      <button type="button" class="btn small" id="dpNext" ${data.page >= data.pages ? "disabled" : ""}>下一页</button>
+    </div>` : "";
+
+    $("view").innerHTML = `<div class="stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">重复媒体版本治理</h2>
+            <p class="card-sub">共 ${C.formatCount(sum.totalGroups)} 组重复 · 可清理 ${C.formatCount(sum.deletableCount)} 个冗余版本 · 预计可释放 ${C.esc(C.formatSize(sum.reclaimableBytes))} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn small" id="btnReanalyzeDup">${C.icon("play", 14)}<span>重新分析</span></button>
+            ${C.num(sum.totalGroups) > 0 ? `<button type="button" class="btn btn-danger-soft small" id="btnPreviewCleanup">${C.icon("trash", 14)}<span>智能预览清理</span></button>` : ""}
+          </div>
+        </div>
+
+        <div class="toolbar-bar">
+          <div class="toolbar-group">
+            <div class="segmented" id="dpModeSeg">
+              <button type="button" data-val="single" class="${f.mode === "single" ? "is-active" : ""}">单版本库 (2+)</button>
+              <button type="button" data-val="dual" class="${f.mode === "dual" ? "is-active" : ""}">双版本库 (3+)</button>
+            </div>
+            <select id="dpTypeSel" aria-label="媒体类型">
+              <option value="">全部类型</option>
+              <option value="Movie"${f.type === "Movie" ? " selected" : ""}>电影</option>
+              <option value="Episode"${f.type === "Episode" ? " selected" : ""}>剧集单集</option>
+            </select>
+            <select id="dpLibSel" aria-label="媒体库">${libOptions}</select>
+          </div>
+          <div class="toolbar-group">
+            <label class="search-box">
+              ${C.icon("search", 14)}
+              <input type="search" id="dpSearch" value="${C.esc(f.q)}" placeholder="搜索片名、剧名或路径…">
+            </label>
+          </div>
+        </div>
+
+        ${listHTML}
+        ${pagerHTML}
+      </section>
+    </div>`;
+
+    bindCopyHandlers($("view"));
+    if (keepFocus && $("dpSearch")) {
+      $("dpSearch").focus();
+      if (selPos != null) $("dpSearch").setSelectionRange(selPos, selPos);
+    }
+
+    $("dpModeSeg").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        f.mode = btn.dataset.val;
+        try { localStorage.setItem("novaforge.dupMode", f.mode); } catch {}
+        f.page = 1;
+        if (state.boot) renderChrome(state.boot);
+        renderDuplicateView();
+      });
+    });
+    $("dpTypeSel").addEventListener("change", (e) => { f.type = e.target.value; f.page = 1; renderDuplicateView(); });
+    $("dpLibSel").addEventListener("change", (e) => { f.library = e.target.value; f.page = 1; renderDuplicateView(); });
+    let dtimer = null;
+    $("dpSearch").addEventListener("input", (e) => {
+      clearTimeout(dtimer);
+      dtimer = setTimeout(() => { f.q = e.target.value.trim(); f.page = 1; renderDuplicateView(); }, 300);
+    });
+    $("view").querySelectorAll(".dup-head").forEach((head) => {
+      head.addEventListener("click", () => {
+        const card = head.parentElement;
+        const body = card.querySelector(".dup-body");
+        const next = body.hidden;
+        body.hidden = !next;
+        card.classList.toggle("is-open", next);
+        f.openGroups[card.dataset.group] = next;
+      });
+    });
+    if ($("dpPrev")) $("dpPrev").addEventListener("click", () => { f.page--; renderDuplicateView(); });
+    if ($("dpNext")) $("dpNext").addEventListener("click", () => { f.page++; renderDuplicateView(); });
+
+    $("btnReanalyzeDup").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await C.api("./api/analyze/duplicate-media", { method: "POST" });
+        C.toast(`分析完成：扫描 ${C.formatCount(res.result.totalScanned)} 条，发现 ${C.formatCount(res.result.groupCount)} 组重复`);
+        await loadBootstrap(true);
+        await renderDuplicateView();
+      } catch (err) { showError(err.message); } finally { btn.disabled = false; }
+    });
+    if ($("btnPreviewCleanup")) $("btnPreviewCleanup").addEventListener("click", openDuplicateCleanupModal);
+  }
+
+  function openDuplicateCleanupModal() {
+    const minCount = state.dup.mode === "dual" ? 3 : 2;
+    let pPage = 1;
+    let deleteAll = false;
+    const selected = new Set();
+    let previewData = null;
+
+    openModal({
+      title: "智能清理重复媒体",
+      sub: `默认每组保留体积最大版本，勾选其余较小版本（当前：${state.dup.mode === "dual" ? "双版本 3+" : "单版本 2+"} 模式）`,
+      bodyHTML: `<div class="empty">正在生成清理预览…</div>`,
+      footHTML: `<button type="button" class="btn" id="pvClose">关闭</button>`,
+      onMount: (_, foot) => { foot.querySelector("#pvClose").addEventListener("click", closeModal); },
+    });
+
+    const loadPage = async () => {
+      $("modalBody").innerHTML = `<div class="empty">正在加载第 ${pPage} 页预览…</div>`;
+      try {
+        previewData = await C.api(`./api/duplicate-media/preview?minCount=${minCount}&page=${pPage}&size=30`);
+        if (!deleteAll) {
+          (previewData.groups || []).forEach((g) => {
+            (g.items || []).forEach((it) => { if (it.shouldDelete) selected.add(it.itemId); });
+          });
+        }
+        renderPreview();
+      } catch (e) {
+        $("modalBody").innerHTML = C.empty("加载预览失败", e.message);
+      }
+    };
+
+    const renderPreview = () => {
+      const groups = (previewData && previewData.groups) || [];
+      if (!groups.length) {
+        $("modalBody").innerHTML = C.empty("没有可清理的重复媒体", "");
+        $("modalFoot").innerHTML = `<button type="button" class="btn" id="pvCancel">关闭</button>`;
+        $("pvCancel").addEventListener("click", closeModal);
+        return;
+      }
+      const totalDel = C.num(previewData.totalDeleteCount);
+      const totalFreed = C.formatSize(previewData.totalFreedSize);
+      const countNow = deleteAll ? totalDel : selected.size;
+
+      $("modalBody").innerHTML = `
+        <div class="modal-toolbar">
+          <div class="row-actions">
+            ${deleteAll
+              ? `<span class="chip tone-rose">跨页全选：将清理全部 ${C.formatCount(totalDel)} 个冗余版本（约 ${C.esc(totalFreed)}）</span>
+                 <button type="button" class="btn small" id="pvCancelAll">切回手动勾选</button>`
+              : `<button type="button" class="btn btn-danger-soft small" id="pvSelectAllGlobal">跨页选择全部冗余 (${C.formatCount(totalDel)})</button>
+                 <span class="chip">已勾选 ${selected.size} 项</span>`
+            }
+          </div>
+          <span class="tabular" style="font-size:12px;color:var(--muted);">第 ${previewData.page} / ${previewData.pages} 页 · 共 ${C.formatCount(previewData.totalGroups)} 组</span>
+        </div>
+        ${groups.map((g) => `<div class="pv-group">
+          <div class="pv-head">
+            <span class="chip tone-${C.typeTone(g.mediaType)}">${C.esc(C.typeLabel(g.mediaType))}</span>
+            <span>${C.esc(g.groupName)}</span>
+          </div>
+          <div class="pv-body">
+            ${(g.items || []).map((it) => {
+              const checked = deleteAll ? it.shouldDelete : selected.has(it.itemId);
+              return `<label class="check-row ${checked ? "is-del" : ""}">
+                <input type="checkbox" data-pv="${C.esc(it.itemId)}" ${checked ? "checked" : ""} ${deleteAll ? "disabled" : ""}>
+                <span class="chip ${checked ? "tone-rose" : "tone-emerald"}">${checked ? "删除" : "保留"}</span>
+                <div class="check-main">
+                  <div class="check-name">${C.esc(it.name)}</div>
+                  <div class="check-path">${C.esc(it.path)}</div>
+                </div>
+                <code class="tabular">${C.esc(C.formatSize(it.fileSize))}</code>
+              </label>`;
+            }).join("")}
+          </div>
+        </div>`).join("")}
+      `;
+
+      $("modalFoot").innerHTML = `
+        <div class="row-actions">
+          ${previewData.pages > 1 ? `
+            <button type="button" class="btn small" id="pvPrev" ${pPage <= 1 ? "disabled" : ""}>上一页</button>
+            <button type="button" class="btn small" id="pvNext" ${pPage >= previewData.pages ? "disabled" : ""}>下一页</button>
+          ` : ""}
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn" id="pvCancel">取消</button>
+          <button type="button" class="btn btn-danger" id="pvExecute" ${countNow === 0 ? "disabled" : ""}>确认清理 (${C.formatCount(countNow)})</button>
+        </div>
+      `;
+
+      if ($("pvSelectAllGlobal")) $("pvSelectAllGlobal").addEventListener("click", () => { deleteAll = true; renderPreview(); });
+      if ($("pvCancelAll")) $("pvCancelAll").addEventListener("click", () => { deleteAll = false; renderPreview(); });
+      if ($("pvPrev")) $("pvPrev").addEventListener("click", () => { pPage--; loadPage(); });
+      if ($("pvNext")) $("pvNext").addEventListener("click", () => { pPage++; loadPage(); });
+      $("modalBody").querySelectorAll("[data-pv]").forEach((cb) => {
+        cb.addEventListener("change", (e) => {
+          if (e.target.checked) selected.add(cb.dataset.pv); else selected.delete(cb.dataset.pv);
+          renderPreview();
+        });
+      });
+      $("pvCancel").addEventListener("click", closeModal);
+      $("pvExecute").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true; btn.textContent = "清理中…";
+        try {
+          const payload = deleteAll ? { deleteAll: true, minCount, confirm: true } : { items: Array.from(selected), minCount, confirm: true };
+          const out = await C.api("./api/duplicate-media/cleanup", { method: "POST", body: payload });
+          closeModal();
+          C.toast(`清理完成：删除 ${out.deletedCount} 个版本，释放 ${C.formatSize(out.freedSize)}${out.failedCount ? `（失败 ${out.failedCount}）` : ""}`);
+          await loadBootstrap(true);
+          await renderDuplicateView();
+        } catch (err) {
+          C.toast(err.message);
+          btn.disabled = false; btn.textContent = `确认清理 (${C.formatCount(countNow)})`;
+        }
+      });
+    };
+
+    loadPage();
+  }
+
+  // ───── 视图 4：连接与维护 ─────
+
+  function renderSettingsView() {
+    const b = state.boot;
+    const cfg = b.config || {};
+    const tc = state.testConn;
+
+    const connBanner = tc ? (tc.ok
+      ? `<div class="callout tone-emerald" style="margin-top:16px;">
+          <div class="callout-left">
+            <span class="callout-ico">${C.icon("check")}</span>
+            <div>
+              <strong>回环通信正常 · ${C.esc(tc.serverName)} (v${C.esc(tc.version)})</strong>
+              <p>已探测 ${C.formatCount(tc.libraryCount)} 个媒体库 · 电影 ${C.formatCount(tc.counts.movies)} · 剧集 ${C.formatCount(tc.counts.series)} · 单集 ${C.formatCount(tc.counts.episodes)}（合计 ${C.formatCount(tc.counts.total)} 条）</p>
+            </div>
+          </div>
+        </div>`
+      : `<div class="callout tone-amber" style="margin-top:16px;">
+          <div class="callout-left">
+            <span class="callout-ico">${C.icon("alert")}</span>
+            <div><strong>连接检测未通过</strong><p>${C.esc(tc.error)}</p></div>
+          </div>
+        </div>`) : "";
+
+    $("view").innerHTML = `<div class="stack">
+      <div class="settings-grid">
+        <section class="card">
+          <div class="card-head">
+            <div><h2 class="card-title">宿主回环连接与安全策略</h2><p class="card-sub">仅允许回环地址访问宿主，管理员密钥绝不回显或外传</p></div>
+            <button type="button" class="btn btn-primary small" id="btnTestConn">${C.icon("shield", 14)}<span>测试回环连接</span></button>
+          </div>
+          <div class="kv-list">
+            <div class="kv-row"><span class="kv-k">宿主回环地址</span><span class="kv-v"><code>${C.esc(cfg.serverUrl || "自动探测 8096/8098")}</code></span></div>
+            <div class="kv-row"><span class="kv-k">管理员 API 密钥</span><span class="kv-v"><span class="chip ${cfg.apiKeyConfigured ? "tone-emerald" : "tone-rose"}">${cfg.apiKeyConfigured ? "已安全配置（不回显）" : "未配置"}</span></span></div>
+            <div class="kv-row"><span class="kv-k">默认重复判定模式</span><span class="kv-v">${cfg.defaultVersionMode === "dual" ? "双版本库（3+ 重复）" : "单版本库（2+ 重复）"}</span></div>
+            <div class="kv-row"><span class="kv-k">扫库完成自动巡检</span><span class="kv-v">${cfg.autoAnalyzeOnScan ? "已开启" : "已关闭"}</span></div>
+            <div class="kv-row"><span class="kv-k">批量删除并发限制</span><span class="kv-v tabular">${C.formatCount(cfg.deleteConcurrency || 3)} 并发</span></div>
+          </div>
+          ${connBanner}
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div><h2 class="card-title">本地缓存维护</h2><p class="card-sub">以下操作仅管理插件本地 SQLite 索引，不会删除真实媒体文件</p></div>
+          </div>
+          <div class="stack" style="gap:10px;">
+            <button type="button" class="btn btn-primary" id="btnSyncAll">${C.icon("play", 14)}<span>全量同步并重新分析</span></button>
+            <button type="button" class="btn" id="btnSyncOnly">${C.icon("sync", 14)}<span>仅重建本地媒体索引</span></button>
+            <button type="button" class="btn btn-danger-soft" id="btnClearCache">${C.icon("trash", 14)}<span>清空本地分析缓存</span></button>
+          </div>
+          <p class="card-sub" style="margin-top:16px;">如需修改密钥或计划任务周期，请通过 NovaEmby 顶栏「插件设置」或控制台「计划任务 → NovaForge」调整。</p>
+        </section>
+      </div>
+    </div>`;
+
+    $("btnTestConn").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        state.testConn = await C.api("./api/test-connection", { method: "POST" });
+      } catch (err) {
+        state.testConn = { ok: false, error: err.message };
+      } finally {
+        btn.disabled = false;
+        renderSettingsView();
+      }
+    });
+    $("btnSyncAll").addEventListener("click", () => triggerSync(true));
+    $("btnSyncOnly").addEventListener("click", () => triggerSync(false));
+    $("btnClearCache").addEventListener("click", () => {
+      openModal({
+        title: "清空本地分析缓存",
+        sub: "仅清空 NovaForge 插件本地 SQLite 缓存与分析结果，不影响 NovaEmby 真实媒体库。",
+        bodyHTML: `<p style="font-size:13px;color:var(--text-2);">清空后可随时点击右上角「全量巡检」重新建立索引。</p>`,
+        footHTML: `<span/><div class="row-actions"><button type="button" class="btn" id="ccCancel">取消</button><button type="button" class="btn btn-danger" id="ccOk">确认清空</button></div>`,
+        onMount: (_, foot) => {
+          foot.querySelector("#ccCancel").addEventListener("click", closeModal);
+          foot.querySelector("#ccOk").addEventListener("click", async (ev) => {
+            ev.currentTarget.disabled = true;
+            try {
+              await C.api("./api/cache/clear", { method: "POST", body: { confirm: true } });
+              closeModal();
+              C.toast("已清空本地缓存");
+              await loadBootstrap(true);
+              renderSettingsView();
+            } catch (err) {
+              C.toast(err.message);
+              ev.currentTarget.disabled = false;
+            }
+          });
+        },
+      });
+    });
+  }
+
+  function bindCopyHandlers(root) {
+    root.querySelectorAll("[data-copy]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        C.copyText(el.dataset.copy, el.dataset.copy.slice(0, 42));
+      });
+    });
+  }
+
+  function boot() {
+    C.fillIcons(document);
+    initTheme();
+
+    $("brandHome").addEventListener("click", () => setView("overview"));
+    $("brandHome").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") setView("overview"); });
+    document.querySelectorAll("#nav .nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => setView(btn.dataset.view));
+    });
+    $("themeBtn").addEventListener("click", () => {
+      applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+    });
+    $("refreshBtn").addEventListener("click", async () => {
+      await loadBootstrap(true);
+      await renderView();
+      C.toast("已刷新");
+    });
+    $("syncBtn").addEventListener("click", () => triggerSync(true));
+    $("cancelSyncBtn").addEventListener("click", async () => {
+      try {
+        await C.api("./api/sync/cancel", { method: "POST" });
+        C.toast("已发送中止同步请求");
+      } catch (e) { showError(e.message); }
+    });
+    $("retryBtn").addEventListener("click", () => renderView());
+    $("modalClose").addEventListener("click", closeModal);
+    $("modalBackdrop").addEventListener("click", (e) => { if (e.target === $("modalBackdrop")) closeModal(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("modalBackdrop").hidden) closeModal(); });
+
+    setView("overview");
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
+})();

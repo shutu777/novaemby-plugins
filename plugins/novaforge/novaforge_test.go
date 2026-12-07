@@ -1,0 +1,424 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/jenley/novaemby-plugins/sdk"
+)
+
+func TestValidateLoopbackServerURL_SSRFProtection(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"", defaultServerURL},
+		{"  ", defaultServerURL},
+		{"http://127.0.0.1:8096", "http://127.0.0.1:8096"},
+		{"http://127.0.0.1:8096/", "http://127.0.0.1:8096"},
+		{"http://localhost:8098", "http://localhost:8098"},
+		{"https://[::1]:8443", "https://[::1]:8443"},
+	}
+	for _, tc := range valid {
+		got, err := validateLoopbackServerURL(tc.in)
+		if err != nil {
+			t.Fatalf("expected valid %q, got error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("validateLoopbackServerURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"http://192.168.1.10:8096",
+		"https://evil.example.com",
+		"http://169.254.169.254/latest/meta-data",
+		"http://user:pass@127.0.0.1:8096",
+		"http://127.0.0.1:8096/emby",
+		"http://127.0.0.1:8096?x=1",
+		"ftp://127.0.0.1:8096",
+		"http://127.0.0.1.evil.com:8096",
+	}
+	for _, raw := range invalid {
+		if _, err := validateLoopbackServerURL(raw); err == nil {
+			t.Fatalf("expected SSRF/invalid URL %q to be rejected", raw)
+		}
+	}
+}
+
+func TestValidateItemID(t *testing.T) {
+	for _, okID := range []string{"64706", "abc_123-XYZ", "e1f774e0dc7c"} {
+		if err := validateItemID(okID); err != nil {
+			t.Fatalf("expected %q valid, got %v", okID, err)
+		}
+	}
+	for _, badID := range []string{"", "../etc/passwd", "123?api_key=x", "123/456", "123 456", strings.Repeat("a", 129)} {
+		if err := validateItemID(badID); err == nil {
+			t.Fatalf("expected %q invalid", badID)
+		}
+	}
+}
+
+func TestDetectScrapeAnomalies(t *testing.T) {
+	items := []MediaItem{
+		{ItemID: "1", Name: "正常电影", Type: "Movie", HasPoster: true, ProviderIDs: map[string]string{"Tmdb": "100"}},
+		{ItemID: "2", Name: "缺封面电影", Type: "Movie", HasPoster: false, ProviderIDs: map[string]string{"tmdb": "101"}},
+		{ItemID: "3", Name: "缺ID剧集", Type: "Series", HasPoster: true, ProviderIDs: map[string]string{}},
+		{ItemID: "4", Name: "两者都缺", Type: "Movie", HasPoster: false, ProviderIDs: map[string]string{"Tmdb": "0"}},
+		{ItemID: "5", Name: "单集不检查", Type: "Episode", HasPoster: false, ProviderIDs: map[string]string{}},
+	}
+	got := DetectScrapeAnomalies(items, "2026-12-07 10:00:00")
+	if len(got) != 3 {
+		t.Fatalf("got %d anomalies, want 3", len(got))
+	}
+	if got[0].ItemID != "2" || !got[0].MissingPoster || got[0].MissingProvider {
+		t.Fatalf("unexpected anomaly[0]: %+v", got[0])
+	}
+	if got[1].ItemID != "3" || got[1].MissingPoster || !got[1].MissingProvider {
+		t.Fatalf("unexpected anomaly[1]: %+v", got[1])
+	}
+	if got[2].ItemID != "4" || !got[2].MissingPoster || !got[2].MissingProvider {
+		t.Fatalf("unexpected anomaly[2]: %+v", got[2])
+	}
+}
+
+func TestDetectDuplicateMedia(t *testing.T) {
+	items := []MediaItem{
+		// 同库同 TMDB 电影 -> 重复
+		{ItemID: "m1", Name: "流浪地球2", Type: "Movie", LibraryName: "华语电影", ProviderIDs: map[string]string{"Tmdb": "842675"}, FileSize: 10 << 30},
+		{ItemID: "m2", Name: "流浪地球2", Type: "Movie", LibraryName: "华语电影", ProviderIDs: map[string]string{"Tmdb": "842675"}, FileSize: 20 << 30},
+		// 不同库同 TMDB 电影 -> 不重复
+		{ItemID: "m3", Name: "流浪地球2", Type: "Movie", LibraryName: "4K电影", ProviderIDs: map[string]string{"Tmdb": "842675"}, FileSize: 40 << 30},
+		// 同剧同季同集 -> 重复（验证 Season 路径优先于错误的 ParentIndexNumber）
+		{ItemID: "s1", Name: "测试剧集", Type: "Series"},
+		{ItemID: "e1", Name: "第5集", Type: "Episode", SeriesID: "s1", ParentIndexNumber: 20, Path: "/media/tv/Show/Season 400/Show.S400E05.1080p.strm", FileSize: 1 << 30},
+		{ItemID: "e2", Name: "第5集", Type: "Episode", SeriesID: "s1", ParentIndexNumber: 20, Path: "/media/tv/Show/Season 400/Show.S400E05.2160p.strm", FileSize: 3 << 30},
+		// 多集合并文件与单集不碰撞
+		{ItemID: "e3", Name: "第13-18集", Type: "Episode", SeriesID: "s1", ParentIndexNumber: 4, Path: "/media/tv/Show/Season 4/Show.S04E13-E18.strm"},
+		{ItemID: "e4", Name: "第13集", Type: "Episode", SeriesID: "s1", ParentIndexNumber: 4, Path: "/media/tv/Show/Season 4/Show.S04E13.strm"},
+	}
+
+	dups := DetectDuplicateMedia(items, "2026-12-07 10:00:00")
+	if len(dups) != 4 {
+		t.Fatalf("got %d duplicate rows, want 4: %+v", len(dups), dups)
+	}
+	ids := map[string]bool{}
+	for _, d := range dups {
+		ids[d.ItemID] = true
+	}
+	for _, want := range []string{"m1", "m2", "e1", "e2"} {
+		if !ids[want] {
+			t.Fatalf("missing expected duplicate item %s", want)
+		}
+	}
+	if ids["m3"] || ids["e3"] || ids["e4"] {
+		t.Fatalf("unexpected false-positive duplicate in %+v", ids)
+	}
+}
+
+func TestEndToEndSyncSecurityAndCleanup(t *testing.T) {
+	const secretKey = "super-secret-nova-admin-key-9999"
+
+	var mu sync.Mutex
+	deletedItems := []string{}
+	downloadedPosters := map[string]string{}
+
+	mockNova := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 安全断言：API Key 只能放在 Header，绝对不能出现在 Query 中
+		if r.URL.Query().Get("api_key") != "" || r.URL.Query().Get("X-Emby-Token") != "" {
+			t.Errorf("SECURITY VIOLATION: token leaked in URL query: %s", r.URL.String())
+		}
+		if r.Header.Get("X-Emby-Token") != secretKey {
+			// 模拟 NovaEmby 鉴权错误返回纯文本（文档 5.1 节）
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("Invalid API key"))
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/emby/System/Info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ServerName": "MockNova", "Version": "4.10.3.0", "Id": "srv-1",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/emby/Items/Counts":
+			// NovaEmby 0.17.73 行为：ItemCount 为 0，使用分类计数
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MovieCount": 3, "SeriesCount": 1, "EpisodeCount": 2, "ItemCount": 0,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/emby/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"ItemId": "lib-mv", "Name": "电影库", "Locations": []string{"/media/movies"}},
+				{"ItemId": "lib-tv", "Name": "剧集库", "Locations": []string{"/media/tv"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/emby/Items":
+			// Stage 2: 按 Ids 查 MediaSources 精准大小
+			if ids := r.URL.Query().Get("Ids"); ids != "" {
+				respItems := []map[string]any{
+					{"Id": "m-small", "MediaSources": []map[string]any{{"Size": 2_000_000_000}}},
+					{"Id": "m-large", "MediaSources": []map[string]any{{"Size": 12_000_000_000}}},
+					{"Id": "e-small", "MediaSources": []map[string]any{{"Size": 800_000_000}}},
+					{"Id": "e-large", "MediaSources": []map[string]any{{"Size": 3_500_000_000}}},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"Items": respItems, "TotalRecordCount": len(respItems)})
+				return
+			}
+			pid := r.URL.Query().Get("ParentId")
+			if pid == "lib-mv" {
+				items := []map[string]any{
+					{"Id": "m-small", "Name": "星际穿越", "Type": "Movie", "Path": "/media/movies/interstellar.1080p.strm", "ProviderIds": map[string]string{"Tmdb": "157336"}, "ImageTags": map[string]string{"Primary": "p1"}},
+					{"Id": "m-large", "Name": "星际穿越", "Type": "Movie", "Path": "/media/movies/interstellar.4k.strm", "ProviderIds": map[string]string{"Tmdb": "157336"}, "ImageTags": map[string]string{"Primary": "p2"}},
+					{"Id": "m-bad", "Name": "未刮削电影", "Type": "Movie", "Path": "/media/movies/unknown.strm", "ProviderIds": map[string]string{"Tmdb": "999"}, "ImageTags": map[string]string{}},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items)})
+				return
+			}
+			if pid == "lib-tv" {
+				items := []map[string]any{
+					{"Id": "s-1", "Name": "三体", "Type": "Series", "Path": "/media/tv/santi", "ProviderIds": map[string]string{"Tmdb": "108545"}, "ImageTags": map[string]string{"Primary": "p3"}},
+					{"Id": "e-small", "Name": "第1集", "Type": "Episode", "SeriesId": "s-1", "SeriesName": "三体", "ParentIndexNumber": 1, "IndexNumber": 1, "Path": "/media/tv/santi/Season 1/S01E01.1080p.strm", "ImageTags": map[string]string{}},
+					{"Id": "e-large", "Name": "第1集", "Type": "Episode", "SeriesId": "s-1", "SeriesName": "三体", "ParentIndexNumber": 1, "IndexNumber": 1, "Path": "/media/tv/santi/Season 1/S01E01.2160p.strm", "ImageTags": map[string]string{}},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items)})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/emby/Items/m-bad/RemoteImages":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Images": []map[string]any{
+					{"ProviderName": "TheMovieDb", "Url": "https://image.tmdb.org/t/p/original/poster.jpg", "Type": "Primary"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/emby/Items/m-bad/RemoteImages/Download":
+			mu.Lock()
+			downloadedPosters["m-bad"] = r.URL.Query().Get("ImageUrl")
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/DeleteVersion"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/emby/Items/"), "/DeleteVersion")
+			mu.Lock()
+			deletedItems = append(deletedItems, id)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/emby/Items/"):
+			id := strings.TrimPrefix(r.URL.Path, "/emby/Items/")
+			mu.Lock()
+			deletedItems = append(deletedItems, id)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockNova.Close()
+
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	app := newApplication()
+	app.store = st
+	app.version = "1.0.0"
+	app.setConfig(sdk.Config{
+		"serverUrl":          mockNova.URL,
+		"serverApiKey":       secretKey,
+		"defaultVersionMode": "single",
+		"deleteConcurrency":  int64(2),
+	})
+	routes := app.routes()
+	adminUser := &sdk.User{ID: "u-admin", Name: "shutu", IsAdmin: true}
+	normalUser := &sdk.User{ID: "u-guest", Name: "guest", IsAdmin: false}
+
+	// 1. 权限安全测试：未登录 401，普通用户 403
+	for routeKey, handler := range routes {
+		respUnauth := handler(nil, &sdk.Request{Context: context.Background(), User: nil})
+		if respUnauth.Status != http.StatusUnauthorized {
+			t.Fatalf("route %s unauth status = %d, want 401", routeKey, respUnauth.Status)
+		}
+		respUser := handler(nil, &sdk.Request{Context: context.Background(), User: normalUser})
+		if respUser.Status != http.StatusForbidden {
+			t.Fatalf("route %s non-admin status = %d, want 403", routeKey, respUser.Status)
+		}
+	}
+
+	// 2. 执行完整同步与分析
+	if _, err := app.executeSync(context.Background(), nil, true, nil); err != nil {
+		t.Fatalf("executeSync failed: %v", err)
+	}
+
+	// 3. 安全测试：bootstrap 响应绝不能泄漏 serverApiKey
+	bootResp := routes["GET /novaforge/api/bootstrap"](nil, &sdk.Request{Context: context.Background(), User: adminUser})
+	if bootResp.Status != http.StatusOK {
+		t.Fatalf("bootstrap status = %d", bootResp.Status)
+	}
+	if strings.Contains(string(bootResp.Body), secretKey) {
+		t.Fatalf("SECURITY VIOLATION: bootstrap leaked serverApiKey")
+	}
+	if bootResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+
+	// 4. 验证页面 CSP 与安全头
+	pageResp := routes["GET /novaforge"](nil, &sdk.Request{Context: context.Background(), Path: "/novaforge", User: adminUser})
+	if pageResp.Status != http.StatusOK || !strings.Contains(pageResp.Header.Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("missing or invalid CSP header: %q", pageResp.Header.Get("Content-Security-Policy"))
+	}
+
+	// 5. 安全测试：越权删除不在异常白名单中的正常条目必须被拒绝
+	badDel := routes["POST /novaforge/api/scrape-anomalies/delete"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    adminUser,
+		Body:    []byte(`{"items":["m-large"],"confirm":true}`),
+	})
+	if badDel.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 when trying to delete non-anomaly item, got %d: %s", badDel.Status, string(badDel.Body))
+	}
+	if len(deletedItems) != 0 {
+		t.Fatalf("SECURITY VIOLATION: non-anomaly item was deleted: %v", deletedItems)
+	}
+
+	// 6. 安全测试：缺少 confirm:true 必须拒绝删除
+	noConfirm := routes["POST /novaforge/api/scrape-anomalies/delete"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    adminUser,
+		Body:    []byte(`{"items":["m-bad"],"confirm":false}`),
+	})
+	if noConfirm.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 without confirm:true, got %d", noConfirm.Status)
+	}
+
+	// 7. 单条补封面：应下载远程封面并将 m-bad 移出异常表
+	posterResp := routes["POST /novaforge/api/scrape-anomalies/find-poster"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    adminUser,
+		Body:    []byte(`{"itemId":"m-bad"}`),
+	})
+	if posterResp.Status != http.StatusOK {
+		t.Fatalf("find-poster status = %d: %s", posterResp.Status, string(posterResp.Body))
+	}
+	if downloadedPosters["m-bad"] != "https://image.tmdb.org/t/p/original/poster.jpg" {
+		t.Fatalf("unexpected downloaded poster: %+v", downloadedPosters)
+	}
+	sumAfterPoster, _ := st.ScrapeAnomalySummary()
+	if sumAfterPoster.Total != 0 {
+		t.Fatalf("expected 0 remaining anomalies after fixing poster, got %d", sumAfterPoster.Total)
+	}
+
+	// 8. 重复媒体预览与自动清理（保留最大文件 m-large / e-large，删除 m-small / e-small）
+	prevResp := routes["GET /novaforge/api/duplicate-media/preview"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    adminUser,
+		Query:   url.Values{"minCount": {"2"}},
+	})
+	if prevResp.Status != http.StatusOK {
+		t.Fatalf("preview status = %d", prevResp.Status)
+	}
+	var prevBody struct {
+		TotalGroups      int   `json:"totalGroups"`
+		TotalDeleteCount int   `json:"totalDeleteCount"`
+		TotalFreedSize   int64 `json:"totalFreedSize"`
+	}
+	if err := json.Unmarshal(prevResp.Body, &prevBody); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if prevBody.TotalGroups != 2 || prevBody.TotalDeleteCount != 2 || prevBody.TotalFreedSize != 2_800_000_000 {
+		t.Fatalf("unexpected preview stats: %+v", prevBody)
+	}
+
+	cleanResp := routes["POST /novaforge/api/duplicate-media/cleanup"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    adminUser,
+		Body:    []byte(`{"deleteAll":true,"minCount":2,"confirm":true}`),
+	})
+	if cleanResp.Status != http.StatusOK {
+		t.Fatalf("cleanup status = %d: %s", cleanResp.Status, string(cleanResp.Body))
+	}
+	delSet := map[string]bool{}
+	for _, id := range deletedItems {
+		delSet[id] = true
+	}
+	if !delSet["m-small"] || !delSet["e-small"] || delSet["m-large"] || delSet["e-large"] {
+		t.Fatalf("expected only smaller versions deleted, got %v", deletedItems)
+	}
+
+	// 9. 验证删除后重复组自动清空
+	dupSumAfter, _ := st.DuplicateSummary(2)
+	if dupSumAfter.TotalGroups != 0 {
+		t.Fatalf("expected 0 duplicate groups after cleanup, got %d", dupSumAfter.TotalGroups)
+	}
+
+	// 10. 验证 library.items_deleted 事件自动清理本地缓存
+	app.onEvent(nil, sdk.Event{
+		Name: "library.items_deleted",
+		Data: json.RawMessage(`{"LibraryID":"lib-mv","Items":[{"ID":"m-large","Type":"Movie","Name":"星际穿越"}]}`),
+	})
+	statsAfterEvt, _ := st.CacheStats()
+	if statsAfterEvt.MovieCount != 1 { // 仅剩 m-bad
+		t.Fatalf("expected 1 movie left after event deletion, got %d", statsAfterEvt.MovieCount)
+	}
+
+	// 11. 验证宿主 401 纯文本鉴权错误处理（不崩溃、不泄漏密钥）
+	badClient, err := newNovaClient(mockNova.URL, "wrong-key")
+	if err != nil {
+		t.Fatalf("newNovaClient: %v", err)
+	}
+	if _, err := badClient.TestConnection(context.Background()); err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "wrong-key") {
+		t.Fatalf("unexpected 401 error handling: %v", err)
+	}
+}
+
+func TestResolutionTieBreakerAndSafeSyncFailure(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	// 写入两条 file_size 均为 0 但分辨率不同的重复电影（1080p vs 4K）
+	items := []MediaItem{
+		{ItemID: "mv-1080", Name: "沙丘", Type: "Movie", LibraryName: "电影", ProviderIDs: map[string]string{"Tmdb": "438631"}, Width: 1920, Height: 1080, FileSize: 0, CachedAt: "2026-12-07 10:00:00"},
+		{ItemID: "mv-4k", Name: "沙丘", Type: "Movie", LibraryName: "电影", ProviderIDs: map[string]string{"Tmdb": "438631"}, Width: 3840, Height: 2160, FileSize: 0, CachedAt: "2026-12-07 10:00:00"},
+	}
+	if err := st.UpsertMediaBatch(items); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if _, _, err := st.AnalyzeDuplicateMediaFromCache("2026-12-07 10:00:00"); err != nil {
+		t.Fatalf("analyze: %v", err)
+	}
+
+	// 验证预览中 4K 版本被保留（ShouldDelete=false），1080p 版本标记为删除
+	groups, _, _, err := st.PreviewDuplicateCleanup(2, 1, 20)
+	if err != nil || len(groups) != 1 || len(groups[0].Items) != 2 {
+		t.Fatalf("unexpected preview: err=%v groups=%+v", err, groups)
+	}
+	if groups[0].Items[0].ItemID != "mv-4k" || groups[0].Items[0].ShouldDelete {
+		t.Fatalf("expected mv-4k kept, got %+v", groups[0].Items[0])
+	}
+	if groups[0].Items[1].ItemID != "mv-1080" || !groups[0].Items[1].ShouldDelete {
+		t.Fatalf("expected mv-1080 deleted, got %+v", groups[0].Items[1])
+	}
+
+	// 验证同步中途失败不会清空既有缓存
+	app := newApplication()
+	app.store = st
+	app.setConfig(sdk.Config{
+		"serverUrl":    "http://127.0.0.1:1", // 必然连接失败
+		"serverApiKey": "dummy",
+	})
+	if _, err := app.executeSync(context.Background(), nil, true, nil); err == nil {
+		t.Fatalf("expected sync error")
+	}
+	stats, err := st.CacheStats()
+	if err != nil || stats.TotalItems != 2 {
+		t.Fatalf("expected existing 2 cached items preserved after failed sync, got %d (err=%v)", stats.TotalItems, err)
+	}
+}

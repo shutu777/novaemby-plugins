@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#090b10">
+  <title>NovaForge · 媒体库质量巡检</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#view">跳到主要内容</a>
+  <div class="ambient" aria-hidden="true"></div>
+
+  <div class="shell">
+    <header class="cmdbar">
+      <div class="cmdbar-inner">
+        <div class="brand" id="brandHome" role="button" tabindex="0" aria-label="返回总览">
+          <span class="brand-emblem" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M12 2.5L15.1 8.9L21.5 12L15.1 15.1L12 21.5L8.9 15.1L2.5 12L8.9 8.9L12 2.5Z" fill="currentColor" fill-opacity="0.92"/>
+              <circle cx="12" cy="12" r="2.2" fill="var(--emblem-core)"/>
+            </svg>
+          </span>
+          <span class="brand-copy">
+            <strong>NovaForge</strong>
+            <em>Media Audit</em>
+          </span>
+        </div>
+
+        <nav class="nav-pill" id="nav" aria-label="主导航">
+          <button type="button" class="nav-tab is-active" data-view="overview">
+            <span class="nav-ico" data-icon="overview"></span>
+            <span>总览</span>
+          </button>
+          <button type="button" class="nav-tab" data-view="scrape">
+            <span class="nav-ico" data-icon="alert"></span>
+            <span>刮削异常</span>
+            <span class="pill-count tone-rose" id="badgeScrape" hidden>0</span>
+          </button>
+          <button type="button" class="nav-tab" data-view="duplicates">
+            <span class="nav-ico" data-icon="copy"></span>
+            <span>重复媒体</span>
+            <span class="pill-count tone-amber" id="badgeDup" hidden>0</span>
+          </button>
+          <button type="button" class="nav-tab" data-view="settings">
+            <span class="nav-ico" data-icon="settings"></span>
+            <span>连接与维护</span>
+          </button>
+        </nav>
+
+        <div class="cmd-actions">
+          <button type="button" class="btn-sync" id="syncBtn">
+            <span class="sync-ico" data-icon="sync"></span>
+            <span id="syncBtnText">全量巡检</span>
+          </button>
+          <button type="button" class="icon-btn" id="refreshBtn" aria-label="刷新视图" title="刷新视图">
+            <span data-icon="refresh"></span>
+          </button>
+          <button type="button" class="icon-btn" id="themeBtn" aria-label="切换明暗主题" title="切换明暗主题">
+            <span data-icon="theme"></span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="canvas">
+      <div id="syncBanner" class="sync-strip" hidden>
+        <div class="sync-strip-top">
+          <span class="pulse-ring"></span>
+          <strong id="syncBannerTitle">正在流式同步媒体库…</strong>
+          <span id="syncBannerMeta" class="tabular"></span>
+          <button type="button" class="btn small" id="cancelSyncBtn">中止同步</button>
+        </div>
+        <div class="progress-rail"><div class="progress-bar" id="syncProgress"></div></div>
+      </div>
+
+      <div id="notice" class="alert-bar" hidden role="alert">
+        <div class="alert-bar-main">
+          <span data-icon="alert"></span>
+          <span id="noticeText"></span>
+        </div>
+        <button type="button" id="retryBtn" class="btn small">重试</button>
+      </div>
+
+      <main id="view" tabindex="-1" aria-live="polite">
+        <div class="bento-skeleton">
+          <div class="skel hero"></div>
+          <div class="skel"></div>
+          <div class="skel"></div>
+          <div class="skel wide"></div>
+        </div>
+      </main>
+
+      <footer class="footer">
+        <div class="footer-left">
+          <span class="status-dot"></span>
+          <span>NovaForge <code id="versionLine">v1.0.0</code></span>
+          <span class="sep">·</span>
+          <span id="zoneLine">UTC</span>
+          <span class="sep">·</span>
+          <span><strong id="cacheCount" class="tabular">0</strong> 条缓存索引</span>
+        </div>
+        <div class="footer-right" id="footNote">纯 NovaEmby 回环接口 · 全路由管理员鉴权与 CSRF 保护</div>
+      </footer>
+    </div>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="modalTitle">操作确认</h2>
+          <p id="modalSub" class="modal-sub"></p>
+        </div>
+        <button type="button" class="icon-btn small" id="modalClose" aria-label="关闭弹窗">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFoot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript><div class="noscript">NovaForge 需要启用 JavaScript。</div></noscript>
+  <script src="./core.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

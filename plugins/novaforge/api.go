@@ -1,0 +1,680 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jenley/novaemby-plugins/sdk"
+)
+
+//go:embed assets/*
+var assetsFS embed.FS
+
+const (
+	cspHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+		"connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
+	maxBatchItems = 200
+)
+
+func fail(status int, message string) *sdk.Response {
+	return sdk.JSON(status, map[string]any{"error": message})
+}
+
+func (a *application) page(r *sdk.Request) *sdk.Response {
+	body, err := assetsFS.ReadFile("assets/index.html")
+	if err != nil {
+		return fail(http.StatusInternalServerError, "页面资源不可用")
+	}
+	path := r.OriginalPath
+	if path == "" {
+		path = r.Path
+	}
+	if path == "" {
+		path = "/novaforge"
+	}
+	base := strings.TrimSuffix(path, "/") + "/"
+	body = bytes.Replace(body, []byte("<head>"), []byte(`<head><base href="`+html.EscapeString(base)+`">`), 1)
+	resp := sdk.Bytes(http.StatusOK, "text/html; charset=utf-8", body)
+	resp.Header.Set("Content-Security-Policy", cspHeader)
+	resp.Header.Set("X-Content-Type-Options", "nosniff")
+	resp.Header.Set("Referrer-Policy", "same-origin")
+	return resp
+}
+
+func (a *application) static(name, mime string) sdk.HandlerFunc {
+	return func(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
+		body, err := assetsFS.ReadFile("assets/" + name)
+		if err != nil {
+			return fail(http.StatusNotFound, "资源不存在")
+		}
+		resp := sdk.Bytes(http.StatusOK, mime, body)
+		resp.Header.Set("Cache-Control", "public, max-age=300")
+		return resp
+	}
+}
+
+func (a *application) ready(fn sdk.HandlerFunc) sdk.HandlerFunc {
+	return func(h *sdk.Host, r *sdk.Request) *sdk.Response {
+		if a.store == nil {
+			return fail(http.StatusServiceUnavailable, "插件存储尚未就绪")
+		}
+		return fn(h, r)
+	}
+}
+
+func (a *application) routes() map[string]sdk.HandlerFunc {
+	raw := map[string]sdk.HandlerFunc{
+		"GET /novaforge":            func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/":           func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/app.js":     a.static("app.js", "text/javascript; charset=utf-8"),
+		"GET /novaforge/core.js":    a.static("core.js", "text/javascript; charset=utf-8"),
+		"GET /novaforge/styles.css": a.static("styles.css", "text/css; charset=utf-8"),
+
+		"GET /novaforge/api/bootstrap":                         a.ready(a.bootstrapAPI),
+		"GET /novaforge/api/sync/status":                       a.ready(a.syncStatusAPI),
+		"POST /novaforge/api/sync":                             a.ready(a.startSyncAPI),
+		"POST /novaforge/api/sync/cancel":                      a.ready(a.cancelSyncAPI),
+		"POST /novaforge/api/test-connection":                  a.ready(a.testConnectionAPI),
+		"POST /novaforge/api/analyze/scrape-anomaly":           a.ready(a.analyzeScrapeAPI),
+		"GET /novaforge/api/scrape-anomalies":                  a.ready(a.listScrapeAnomaliesAPI),
+		"GET /novaforge/api/scrape-anomalies/missing-posters":  a.ready(a.missingPostersAPI),
+		"POST /novaforge/api/scrape-anomalies/find-poster":     a.ready(a.findSinglePosterAPI),
+		"POST /novaforge/api/scrape-anomalies/batch-find-posters": a.ready(a.batchFindPostersAPI),
+		"POST /novaforge/api/scrape-anomalies/delete":          a.ready(a.deleteScrapeAnomaliesAPI),
+		"POST /novaforge/api/analyze/duplicate-media":          a.ready(a.analyzeDuplicateAPI),
+		"GET /novaforge/api/duplicate-media":                   a.ready(a.listDuplicatesAPI),
+		"GET /novaforge/api/duplicate-media/preview":           a.ready(a.previewDuplicateCleanupAPI),
+		"POST /novaforge/api/duplicate-media/cleanup":          a.ready(a.cleanupDuplicatesAPI),
+		"POST /novaforge/api/cache/clear":                      a.ready(a.clearCacheAPI),
+	}
+
+	// 统一管理员强校验与安全响应头：绝不依赖单一层鉴权
+	wrapped := make(map[string]sdk.HandlerFunc, len(raw))
+	for key, handler := range raw {
+		next := handler
+		wrapped[key] = func(h *sdk.Host, r *sdk.Request) *sdk.Response {
+			if r.User == nil {
+				return fail(http.StatusUnauthorized, "需要登录管理员账号")
+			}
+			if !r.User.IsAdmin {
+				return fail(http.StatusForbidden, "仅管理员可访问 NovaForge")
+			}
+			resp := next(h, r)
+			if resp == nil {
+				resp = sdk.Status(http.StatusNoContent)
+			}
+			if resp.Header == nil {
+				resp.Header = http.Header{}
+			}
+			if resp.Header.Get("Cache-Control") == "" {
+				resp.Header.Set("Cache-Control", "no-store")
+			}
+			if resp.Header.Get("X-Content-Type-Options") == "" {
+				resp.Header.Set("X-Content-Type-Options", "nosniff")
+			}
+			resp.Header.Set("Referrer-Policy", "same-origin")
+			return resp
+		}
+	}
+	return wrapped
+}
+
+func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
+	cacheStats, err := a.store.CacheStats()
+	if err != nil {
+		return fail(http.StatusInternalServerError, "读取缓存统计失败")
+	}
+	anomalySum, err := a.store.ScrapeAnomalySummary()
+	if err != nil {
+		return fail(http.StatusInternalServerError, "读取异常统计失败")
+	}
+	dupSingle, _ := a.store.DuplicateSummary(2)
+	dupDual, _ := a.store.DuplicateSummary(3)
+	logs, _ := a.store.RecentScanLogs(15)
+
+	cfg := a.cfg()
+	rawServerURL := strings.TrimSpace(cfg.String("serverUrl"))
+	serverURL := ""
+	if rawServerURL != "" {
+		if v, err := validateLoopbackServerURL(rawServerURL); err == nil {
+			serverURL = v
+		}
+	}
+	defaultMode := cfg.String("defaultVersionMode")
+	if defaultMode != "dual" {
+		defaultMode = "single"
+	}
+	concurrency := int(cfg.Int("deleteConcurrency"))
+	if concurrency < 1 || concurrency > 5 {
+		concurrency = 3
+	}
+
+	// 安全：绝不返回 serverApiKey 原文或片段，仅返回是否已配置布尔值
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"version":  a.version,
+		"server":   a.server,
+		"timeZone": a.clk.zone.String(),
+		"now":      a.clk.nowStamp(),
+		"config": map[string]any{
+			"apiKeyConfigured":   strings.TrimSpace(cfg.String("serverApiKey")) != "",
+			"serverUrl":          serverURL,
+			"defaultVersionMode": defaultMode,
+			"autoAnalyzeOnScan":  cfg.Bool("autoAnalyzeOnScan"),
+			"deleteConcurrency":  concurrency,
+		},
+		"cache":          cacheStats,
+		"scrapeSummary":  anomalySum,
+		"dupSingle":      dupSingle,
+		"dupDual":        dupDual,
+		"sync":           a.syncMgr.snapshot(),
+		"logs":           logs,
+		"lastScrapeAt":   a.store.LastModuleTime("scrape_anomaly"),
+		"lastDupAt":      a.store.LastModuleTime("duplicate_media"),
+	})
+}
+
+func (a *application) syncStatusAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	stats, _ := a.store.CacheStats()
+	resp := map[string]any{
+		"sync":  a.syncMgr.snapshot(),
+		"cache": stats,
+	}
+	if r.Query.Get("freshness") == "1" {
+		resp["freshness"] = a.checkFreshness(r.Context)
+	}
+	return sdk.JSON(http.StatusOK, resp)
+}
+
+func (a *application) startSyncAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var body struct {
+		Analyze *bool `json:"analyze"`
+	}
+	if len(r.Body) > 0 {
+		_ = json.Unmarshal(r.Body, &body)
+	}
+	analyze := true
+	if body.Analyze != nil {
+		analyze = *body.Analyze
+	}
+	st, err := a.startBackgroundSync(h, analyze)
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	return sdk.JSON(http.StatusAccepted, map[string]any{
+		"message": "同步任务已启动",
+		"sync":    st,
+	})
+}
+
+func (a *application) cancelSyncAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
+	if !a.syncMgr.snapshot().Running {
+		return sdk.JSON(http.StatusOK, map[string]any{"cancelled": false, "sync": a.syncMgr.snapshot()})
+	}
+	a.syncMgr.stop()
+	return sdk.JSON(http.StatusOK, map[string]any{"cancelled": true, "sync": a.syncMgr.snapshot()})
+}
+
+func (a *application) testConnectionAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	ctx, cancel := context.WithTimeout(r.Context, 15*time.Second)
+	defer cancel()
+
+	info, err := client.TestConnection(ctx)
+	if err != nil {
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	counts, err := client.ItemCounts(ctx)
+	if err != nil {
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	folders, _ := client.VirtualFolders(ctx)
+
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"ok":           true,
+		"serverName":   info.ServerName,
+		"version":      info.Version,
+		"libraryCount": len(folders),
+		"counts": map[string]int64{
+			"movies":   counts.MovieCount,
+			"series":   counts.SeriesCount,
+			"episodes": counts.EpisodeCount,
+			"total":    counts.TotalMedia(),
+		},
+	})
+}
+
+func (a *application) analyzeScrapeAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	if a.syncMgr.snapshot().Running {
+		return fail(http.StatusConflict, "同步任务正在运行中，请等待同步完成后再分析")
+	}
+	stats, err := a.store.CacheStats()
+	if err != nil || stats.TotalItems == 0 {
+		return fail(http.StatusBadRequest, "本地媒体缓存为空，请先执行一次媒体库同步")
+	}
+	res, err := a.store.AnalyzeScrapeAnomaliesFromCache(a.clk.nowStamp())
+	if err != nil {
+		return fail(http.StatusInternalServerError, "分析刮削异常失败: "+err.Error())
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"result":    res,
+		"freshness": a.checkFreshness(r.Context),
+	})
+}
+
+func (a *application) listScrapeAnomaliesAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	f := anomalyFilter{
+		Issue:   strings.TrimSpace(r.Query.Get("issue")),
+		Type:    strings.TrimSpace(r.Query.Get("type")),
+		Library: strings.TrimSpace(r.Query.Get("library")),
+		Search:  strings.TrimSpace(r.Query.Get("q")),
+		Page:    atoiDefault(r.Query.Get("page"), 1),
+		Size:    atoiDefault(r.Query.Get("size"), 20),
+	}
+	items, total, err := a.store.ListScrapeAnomalies(f)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "查询刮削异常列表失败")
+	}
+	sum, _ := a.store.ScrapeAnomalySummary()
+	pages := 1
+	if total > 0 {
+		pages = int((total + int64(f.Size) - 1) / int64(f.Size))
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"items":        items,
+		"total":        total,
+		"page":         minInt(f.Page, pages),
+		"size":         f.Size,
+		"pages":        pages,
+		"summary":      sum,
+		"lastAnalyzed": a.store.LastModuleTime("scrape_anomaly"),
+	})
+}
+
+func (a *application) missingPostersAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
+	items, err := a.store.ListMissingPosterItems(500)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "查询缺封面列表失败")
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
+func (a *application) findSinglePosterAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		ItemID string `json:"itemId"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil || validateItemID(req.ItemID) != nil {
+		return fail(http.StatusBadRequest, "请提供有效的条目 ID")
+	}
+	// 白名单校验：只允许处理刮削异常表中实际存在的条目
+	existing, err := a.store.FilterExistingAnomalies([]string{req.ItemID})
+	if err != nil || len(existing) == 0 {
+		return fail(http.StatusNotFound, "该条目不在当前刮削异常列表中")
+	}
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+
+	images, err := client.RemoteImages(r.Context, req.ItemID, "Primary")
+	if err != nil {
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	if len(images) == 0 {
+		return fail(http.StatusNotFound, "未找到可用的远程封面图片")
+	}
+	chosen := images[0]
+	if err := client.DownloadRemoteImage(r.Context, req.ItemID, "Primary", chosen.URL, chosen.ProviderName); err != nil {
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	_ = a.store.MarkPosterFixed(req.ItemID)
+	if h != nil {
+		h.Info("已补全条目封面", "itemId", req.ItemID, "provider", chosen.ProviderName)
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"itemId":       req.ItemID,
+		"providerName": chosen.ProviderName,
+	})
+}
+
+func (a *application) batchFindPostersAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		Items []string `json:"items"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil || len(req.Items) == 0 {
+		return fail(http.StatusBadRequest, "请至少选择一个条目")
+	}
+	if len(req.Items) > maxBatchItems {
+		return fail(http.StatusBadRequest, fmt.Sprintf("单次最多批量处理 %d 个条目", maxBatchItems))
+	}
+	cleanIDs := sanitizeIDList(req.Items)
+	allowed, err := a.store.FilterExistingAnomalies(cleanIDs)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "校验条目列表失败")
+	}
+	if len(allowed) == 0 {
+		return fail(http.StatusBadRequest, "所选条目不在当前刮削异常列表中")
+	}
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+
+	successCount, noImageCount, failedCount := 0, 0, 0
+	for _, id := range cleanIDs {
+		if _, ok := allowed[id]; !ok {
+			continue
+		}
+		if r.Context.Err() != nil {
+			failedCount++
+			continue
+		}
+		images, err := client.RemoteImages(r.Context, id, "Primary")
+		if err != nil {
+			failedCount++
+			continue
+		}
+		if len(images) == 0 {
+			noImageCount++
+			continue
+		}
+		if err := client.DownloadRemoteImage(r.Context, id, "Primary", images[0].URL, images[0].ProviderName); err != nil {
+			failedCount++
+			continue
+		}
+		_ = a.store.MarkPosterFixed(id)
+		successCount++
+	}
+
+	if h != nil && successCount > 0 {
+		_ = h.Activity(r.Context, "NovaForge 批量补封面",
+			fmt.Sprintf("管理员 %s 批量补全封面：成功 %d，无图 %d，失败 %d", r.User.Name, successCount, noImageCount, failedCount), "info")
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"successCount": successCount,
+		"noImageCount": noImageCount,
+		"failedCount":  failedCount,
+	})
+}
+
+func (a *application) deleteScrapeAnomaliesAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		Items   []string `json:"items"`
+		Confirm bool     `json:"confirm"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil || len(req.Items) == 0 {
+		return fail(http.StatusBadRequest, "请选择要删除的异常条目")
+	}
+	if !req.Confirm {
+		return fail(http.StatusBadRequest, "删除操作需要显式确认（confirm: true）")
+	}
+	if len(req.Items) > maxBatchItems {
+		return fail(http.StatusBadRequest, fmt.Sprintf("单次最多删除 %d 个条目", maxBatchItems))
+	}
+	cleanIDs := sanitizeIDList(req.Items)
+	// 安全白名单：禁止删除不在刮削异常表中的任意 ID
+	allowed, err := a.store.FilterExistingAnomalies(cleanIDs)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "校验待删除条目失败")
+	}
+	targetIDs := make([]string, 0, len(allowed))
+	for _, id := range cleanIDs {
+		if _, ok := allowed[id]; ok {
+			targetIDs = append(targetIDs, id)
+		}
+	}
+	if len(targetIDs) == 0 {
+		return fail(http.StatusBadRequest, "所选条目均不在当前刮削异常列表中")
+	}
+
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+
+	succeeded, failed := deleteConcurrent(r.Context, targetIDs, a.deleteConcurrency(), client.DeleteItem)
+	if len(succeeded) > 0 {
+		_ = a.store.RemoveItems(succeeded)
+		if h != nil {
+			_ = h.Activity(r.Context, "NovaForge 删除刮削异常",
+				fmt.Sprintf("管理员 %s 删除 %d 个刮削异常条目（失败 %d）", r.User.Name, len(succeeded), len(failed)), "warn")
+		}
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"deletedCount": len(succeeded),
+		"failedCount":  len(failed),
+		"failedItems":  failed,
+	})
+}
+
+func (a *application) analyzeDuplicateAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	if a.syncMgr.snapshot().Running {
+		return fail(http.StatusConflict, "同步任务正在运行中，请等待同步完成后再分析")
+	}
+	stats, err := a.store.CacheStats()
+	if err != nil || stats.TotalItems == 0 {
+		return fail(http.StatusBadRequest, "本地媒体缓存为空，请先执行一次媒体库同步")
+	}
+	res, needSizeIDs, err := a.store.AnalyzeDuplicateMediaFromCache(a.clk.nowStamp())
+	if err != nil {
+		return fail(http.StatusInternalServerError, "分析重复媒体失败: "+err.Error())
+	}
+	if len(needSizeIDs) > 0 {
+		a.enrichDuplicateSizesOnDemand(r.Context, needSizeIDs)
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"result":    res,
+		"freshness": a.checkFreshness(r.Context),
+	})
+}
+
+func (a *application) listDuplicatesAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	minCount := atoiDefault(r.Query.Get("minCount"), 2)
+	if minCount < 2 {
+		minCount = 2
+	}
+	f := duplicateFilter{
+		MinCount: minCount,
+		Type:     strings.TrimSpace(r.Query.Get("type")),
+		Library:  strings.TrimSpace(r.Query.Get("library")),
+		Search:   strings.TrimSpace(r.Query.Get("q")),
+		Page:     atoiDefault(r.Query.Get("page"), 1),
+		Size:     atoiDefault(r.Query.Get("size"), 20),
+	}
+	groups, totalGroups, err := a.store.ListDuplicateGroups(f)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "查询重复媒体列表失败")
+	}
+	sum, _ := a.store.DuplicateSummary(minCount)
+	pages := 1
+	if totalGroups > 0 {
+		pages = int((totalGroups + int64(f.Size) - 1) / int64(f.Size))
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"groups":       groups,
+		"totalGroups":  totalGroups,
+		"page":         minInt(f.Page, pages),
+		"size":         f.Size,
+		"pages":        pages,
+		"summary":      sum,
+		"lastAnalyzed": a.store.LastModuleTime("duplicate_media"),
+	})
+}
+
+func (a *application) previewDuplicateCleanupAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	minCount := atoiDefault(r.Query.Get("minCount"), 2)
+	if minCount < 2 {
+		minCount = 2
+	}
+	page := atoiDefault(r.Query.Get("page"), 1)
+	size := atoiDefault(r.Query.Get("size"), 50)
+
+	groups, totalGroups, sum, err := a.store.PreviewDuplicateCleanup(minCount, page, size)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "生成清理预览失败")
+	}
+	pages := 1
+	if totalGroups > 0 {
+		pages = int((totalGroups + int64(size) - 1) / int64(size))
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"groups":           groups,
+		"totalGroups":      totalGroups,
+		"page":             minInt(page, pages),
+		"size":             size,
+		"pages":            pages,
+		"totalDeleteCount": sum.DeletableCount,
+		"totalFreedSize":   sum.ReclaimableBytes,
+	})
+}
+
+func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		Items     []string `json:"items"`
+		DeleteAll bool     `json:"deleteAll"`
+		MinCount  int      `json:"minCount"`
+		Confirm   bool     `json:"confirm"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil {
+		return fail(http.StatusBadRequest, "请求参数格式不正确")
+	}
+	if !req.Confirm {
+		return fail(http.StatusBadRequest, "清理操作需要显式确认（confirm: true）")
+	}
+	if req.MinCount < 2 {
+		req.MinCount = 2
+	}
+
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+
+	var targetIDs []string
+	sizeMap := map[string]int64{}
+
+	if req.DeleteAll {
+		list, err := a.store.CollectAllAutoDeleteDuplicates(req.MinCount)
+		if err != nil {
+			return fail(http.StatusInternalServerError, "收集待清理重复项失败")
+		}
+		for _, d := range list {
+			if validateItemID(d.ItemID) == nil {
+				targetIDs = append(targetIDs, d.ItemID)
+				sizeMap[d.ItemID] = d.FileSize
+			}
+		}
+	} else {
+		if len(req.Items) == 0 {
+			return fail(http.StatusBadRequest, "请至少选择一个要清理的重复条目")
+		}
+		if len(req.Items) > maxBatchItems {
+			return fail(http.StatusBadRequest, fmt.Sprintf("单次最多清理 %d 个条目", maxBatchItems))
+		}
+		cleanIDs := sanitizeIDList(req.Items)
+		// 安全白名单：只允许清理当前 duplicate_media 表中存在的条目
+		allowed, err := a.store.FilterExistingDuplicates(cleanIDs)
+		if err != nil {
+			return fail(http.StatusInternalServerError, "校验待清理条目失败")
+		}
+		for _, id := range cleanIDs {
+			if d, ok := allowed[id]; ok {
+				targetIDs = append(targetIDs, id)
+				sizeMap[id] = d.FileSize
+			}
+		}
+	}
+
+	if len(targetIDs) == 0 {
+		return sdk.JSON(http.StatusOK, map[string]any{
+			"deletedCount": 0,
+			"freedSize":    0,
+			"failedCount":  0,
+			"failedItems":  []string{},
+		})
+	}
+
+	succeeded, failed := deleteConcurrent(r.Context, targetIDs, a.deleteConcurrency(), client.DeleteVersion)
+	var freed int64
+	for _, id := range succeeded {
+		freed += sizeMap[id]
+	}
+	if len(succeeded) > 0 {
+		_ = a.store.RemoveItems(succeeded)
+		if h != nil {
+			_ = h.Activity(r.Context, "NovaForge 清理重复媒体",
+				fmt.Sprintf("管理员 %s 清理 %d 个重复版本（失败 %d）", r.User.Name, len(succeeded), len(failed)), "warn")
+		}
+	}
+
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"deletedCount": len(succeeded),
+		"freedSize":    freed,
+		"failedCount":  len(failed),
+		"failedItems":  failed,
+	})
+}
+
+func (a *application) clearCacheAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil || !req.Confirm {
+		return fail(http.StatusBadRequest, "清空本地缓存需要显式确认（confirm: true）")
+	}
+	if a.syncMgr.snapshot().Running {
+		return fail(http.StatusConflict, "同步任务正在运行中，请稍后再清空")
+	}
+	if err := a.store.ClearAll(); err != nil {
+		return fail(http.StatusInternalServerError, "清空本地缓存失败")
+	}
+	if h != nil {
+		h.Info("管理员已清空 NovaForge 本地分析缓存", "user", r.User.Name)
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{"cleared": true})
+}
+
+func sanitizeIDList(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || validateItemID(id) != nil {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func atoiDefault(raw string, fallback int) int {
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
