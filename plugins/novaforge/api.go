@@ -135,6 +135,7 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"GET /novaforge/api/probe-failures/export":             a.ready(a.exportProbeFailuresAPI),
 		"GET /novaforge/api/probe-failures/settings":           a.ready(a.probeSettingsAPI),
 		"POST /novaforge/api/probe-failures/settings":          a.ready(a.saveProbeSettingsAPI),
+		"POST /novaforge/api/probe-failures/delete":            a.ready(a.deleteProbeFailuresAPI),
 		"POST /novaforge/api/cache/clear":                      a.ready(a.clearCacheAPI),
 	}
 
@@ -931,6 +932,49 @@ func (a *application) saveProbeSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 		"saved":            true,
 		"probeHistoryDays": body.ProbeHistoryDays,
 		"settings":         updated,
+	})
+}
+
+// deleteProbeFailuresAPI 删除选中的探测失败媒体条目（单条与批量统一入口，串行/可控并发 + 503 退避重试 + 审计日志）。
+func (a *application) deleteProbeFailuresAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		Items   []string `json:"items"`
+		Confirm bool     `json:"confirm"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil || len(req.Items) == 0 {
+		return fail(http.StatusBadRequest, "请选择要删除的探测失败条目")
+	}
+	if !req.Confirm {
+		return fail(http.StatusBadRequest, "删除操作需要显式确认（confirm: true）")
+	}
+	if len(req.Items) > maxBatchItems {
+		return fail(http.StatusBadRequest, fmt.Sprintf("单次最多删除 %d 个条目", maxBatchItems))
+	}
+	targetIDs := sanitizeIDList(req.Items)
+	if len(targetIDs) == 0 {
+		return fail(http.StatusBadRequest, "所选条目缺少有效的媒体条目 ID")
+	}
+
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+
+	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
+	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
+	defer cancel()
+	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteItem)
+	if len(succeeded) > 0 {
+		_ = a.store.RemoveItems(succeeded)
+		if h != nil {
+			_ = h.Activity(r.Context, "NovaForge 删除探测失败条目",
+				fmt.Sprintf("管理员 %s 删除 %d 个探测失败条目（失败 %d）", r.User.Name, len(succeeded), len(failed)), "warn")
+		}
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"deletedCount": len(succeeded),
+		"failedCount":  len(failed),
+		"failedItems":  failed,
 	})
 }
 

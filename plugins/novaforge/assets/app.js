@@ -44,6 +44,7 @@
       supported: true,
       useProxy: false,
       reqSeq: 0,
+      selected: new Map(),
       data: null,
     },
     testConn: null,
@@ -1204,14 +1205,43 @@
   }
 
   function formatProbeTime(raw) {
-    if (!raw) return "—";
+    if (raw === undefined || raw === null || raw === "") return "—";
     const s = String(raw).trim();
-    const d = new Date(s);
-    if (!Number.isNaN(d.getTime()) && /[-T:]/.test(s)) {
+    if (!s) return "—";
+    let d = null;
+    if (/^\d{10,13}$/.test(s)) {
+      const n = Number(s);
+      d = new Date(s.length <= 10 ? n * 1000 : n);
+    } else if (/[-T:]/.test(s)) {
+      d = new Date(s);
+    }
+    if (d && !Number.isNaN(d.getTime())) {
       const pad = (n) => String(n).padStart(2, "0");
       return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     }
     return s;
+  }
+
+  function pickProbeTime(obj) {
+    const direct = pickField(obj, [
+      "failedAt", "failed_at", "lastFailedAt", "last_failed_at",
+      "occurredAt", "occurred_at", "lastAttemptAt", "last_attempt_at",
+      "firstFailedAt", "first_failed_at", "probedAt", "probed_at",
+      "recordedAt", "recorded_at", "lastErrorAt", "last_error_at",
+      "lastSeenAt", "last_seen_at", "updatedAt", "updated_at",
+      "createdAt", "created_at", "at", "time", "timestamp", "ts",
+    ]);
+    if (direct) return direct;
+    if (obj && typeof obj === "object") {
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === undefined || v === null || v === "") continue;
+        if (/(at|time|date|ts)$/i.test(k) && (typeof v === "string" || typeof v === "number")) {
+          const s = String(v).trim();
+          if (s && s !== "0") return s;
+        }
+      }
+    }
+    return "";
   }
 
   function normalizeProbeItem(raw, libMap) {
@@ -1225,7 +1255,7 @@
     const category = pickField(raw, ["category", "errorCategory", "error_category", "code", "reasonCode"]) || "未分类";
     const message = pickField(raw, ["message", "error", "detail", "reason", "errorMessage", "error_message"]) || "—";
     const path = pickField(raw, ["path", "filePath", "file_path", "relPath", "relativePath"]);
-    const failedAt = pickField(raw, ["failedAt", "failed_at", "lastFailedAt", "last_failed_at", "updatedAt", "updated_at", "createdAt", "created_at", "time", "timestamp"]);
+    const failedAt = pickProbeTime(raw);
     const attempts = pickField(raw, ["attempts", "failCount", "fail_count", "count", "retryCount"]);
     return { itemId, name, kind, libraryId, libraryName, category, message, path, failedAt, attempts };
   }
@@ -1394,6 +1424,9 @@
       .join("");
 
     const exportHref = buildProbeExportURL(f);
+    const selectableItems = items.filter((it) => Boolean(it.itemId));
+    const allPageSelected = selectableItems.length > 0 && selectableItems.every((it) => f.selected.has(it.itemId));
+    const selectedCount = f.selected.size;
 
     let tableHTML = "";
     if (!items.length) {
@@ -1404,6 +1437,9 @@
     } else {
       tableHTML = `<div class="table-wrap"><table>
         <thead><tr>
+          <th style="width:36px;text-align:center;">
+            <input type="checkbox" id="pbSelectAll" aria-label="全选本页"${allPageSelected ? " checked" : ""}${selectableItems.length === 0 ? " disabled" : ""}>
+          </th>
           <th>媒体 / 文件</th>
           <th>来源</th>
           <th>媒体库</th>
@@ -1422,21 +1458,26 @@
             ? `<div class="media-path" data-copy="${C.esc(it.path)}" title="${C.esc(it.path)}">${C.esc(it.path)}</div>`
             : "";
           const attemptTag = it.attempts ? ` <span class="chip" title="失败次数">×${C.esc(it.attempts)}</span>` : "";
+          const checked = it.itemId && f.selected.has(it.itemId);
           return `<tr>
+            <td style="text-align:center;">
+              <input type="checkbox" data-pb-chk="${C.esc(it.itemId)}" aria-label="选择 ${C.esc(it.name)}"${checked ? " checked" : ""}${it.itemId ? "" : " disabled title=\"该记录缺少条目 ID，无法删除\""}>
+            </td>
             <td>
-              <div style="min-width:180px;max-width:320px;">
+              <div style="min-width:180px;max-width:300px;">
                 <div class="media-title" data-copy="${C.esc(it.name)}" title="点击复制">${C.esc(it.name)}</div>
                 ${subPath}
               </div>
             </td>
             <td>${kindBadge}</td>
             <td>${C.esc(it.libraryName)}</td>
-            <td><span class="chip tone-rose">${C.esc(it.category)}</span>${attemptTag}</td>
-            <td><div style="max-width:340px;font-size:12.5px;color:var(--text-2);word-break:break-word;" data-copy="${C.esc(it.message)}" title="点击复制错误详情">${C.esc(it.message)}</div></td>
+            <td><button type="button" class="chip tone-rose" data-pb-cat="${C.esc(it.category)}" title="点击按此分类筛选" style="border:none;cursor:pointer;">${C.esc(it.category)}</button>${attemptTag}</td>
+            <td><div style="max-width:320px;font-size:12.5px;color:var(--text-2);word-break:break-word;" data-copy="${C.esc(it.message)}" title="点击复制错误详情">${C.esc(it.message)}</div></td>
             <td class="tabular" style="white-space:nowrap;font-size:12.5px;color:var(--muted);">${C.esc(formatProbeTime(it.failedAt))}</td>
             <td>
-              <div class="row-actions">
-                ${it.itemId ? `<a class="btn btn-ghost small" href="${C.novaItemURL(it.itemId)}" target="_blank" rel="noopener noreferrer">${C.icon("external", 14)}<span>Nova</span></a>` : `<span style="font-size:12px;color:var(--muted);">—</span>`}
+              <div class="row-actions" style="white-space:nowrap;">
+                ${it.itemId ? `<a class="btn btn-ghost small" href="${C.novaItemURL(it.itemId)}" target="_blank" rel="noopener noreferrer">${C.icon("external", 14)}<span>Nova</span></a>` : ""}
+                ${it.itemId ? `<button type="button" class="btn btn-danger-soft small" data-pb-del="${C.esc(it.itemId)}">${C.icon("trash", 14)}<span>删除</span></button>` : `<span style="font-size:12px;color:var(--muted);">—</span>`}
               </div>
             </td>
           </tr>`;
@@ -1460,6 +1501,8 @@
             <p class="card-sub">直连 NovaEmby 0.17.75+ 管理接口按需查询，零额外扫库开销；接口不返回 STRM 文件内的真实目标地址</p>
           </div>
           <div class="row-actions" style="flex-wrap:wrap;align-items:center;">
+            <button type="button" class="btn btn-ghost small" id="pbClearSel"${selectedCount === 0 ? " hidden" : ""}>清空已选</button>
+            <button type="button" class="btn btn-danger-soft small" id="pbBatchDel" ${selectedCount === 0 ? "disabled title=\"请先在下方勾选要删除的条目\"" : ""}>${C.icon("trash", 14)}<span id="pbBatchDelText">${selectedCount > 0 ? `批量删除 (${C.formatCount(selectedCount)})` : "批量删除"}</span></button>
             <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-2);cursor:pointer;">
               <input type="checkbox" id="pbIncludePath"${f.includePath ? " checked" : ""}>
               <span>CSV 含容器路径</span>
@@ -1509,8 +1552,169 @@
     const resetAndReload = () => {
       f.after = "";
       f.cursorStack = [];
+      f.selected.clear();
       renderProbeView();
     };
+
+    const itemById = new Map();
+    items.forEach((it) => { if (it.itemId) itemById.set(it.itemId, it); });
+
+    const syncSelectionUI = () => {
+      const cnt = f.selected.size;
+      const batchBtn = $("pbBatchDel");
+      const batchText = $("pbBatchDelText");
+      if (batchBtn) {
+        batchBtn.disabled = cnt === 0;
+        batchBtn.title = cnt === 0 ? "请先在下方勾选要删除的条目" : "";
+      }
+      if (batchText) {
+        batchText.textContent = cnt > 0 ? `批量删除 (${C.formatCount(cnt)})` : "批量删除";
+      }
+      const clearBtn = $("pbClearSel");
+      if (clearBtn) clearBtn.hidden = cnt === 0;
+      const selAll = $("pbSelectAll");
+      if (selAll) {
+        selAll.checked = selectableItems.length > 0 && selectableItems.every((it) => f.selected.has(it.itemId));
+      }
+    };
+
+    const openProbeDeleteModal = (targets) => {
+      const list = targets.filter((t) => t && t.itemId);
+      if (!list.length) {
+        C.toast("没有可删除的有效条目");
+        return;
+      }
+      const preview = list.slice(0, 12);
+      const moreCount = list.length - preview.length;
+      const bodyHTML = `
+        <div class="callout tone-rose" style="margin-bottom:14px;">
+          <div class="callout-left">
+            <span class="callout-ico">${C.icon("alert")}</span>
+            <div>
+              <strong>不可撤销的真实删除</strong>
+              <p>将通过 NovaEmby 宿主删除这 <strong>${C.formatCount(list.length)}</strong> 个媒体条目（按媒体库设置执行深度删除，含对应的本地文件或 .strm 文件），删除后无法恢复。</p>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:280px;overflow:auto;">
+          <table>
+            <thead><tr><th>条目名称</th><th>来源</th><th>媒体库</th><th>分类</th></tr></thead>
+            <tbody>${preview.map((it) => `<tr>
+              <td><div class="media-title">${C.esc(it.name)}</div></td>
+              <td><span class="chip ${it.kind === "strm" ? "tone-amber" : "tone-accent"}">${it.kind === "strm" ? "STRM" : (it.kind === "file" ? "本地文件" : C.esc(it.kind || "未知"))}</span></td>
+              <td>${C.esc(it.libraryName || "—")}</td>
+              <td><span class="chip tone-rose">${C.esc(it.category || "—")}</span></td>
+            </tr>`).join("")}</tbody>
+          </table>
+        </div>
+        ${moreCount > 0 ? `<p style="margin-top:8px;font-size:12px;color:var(--muted);">以及其余 ${C.formatCount(moreCount)} 个已勾选条目…</p>` : ""}
+      `;
+      openModal({
+        title: list.length === 1 ? "确认删除探测失败条目" : `确认批量删除 ${C.formatCount(list.length)} 个条目`,
+        sub: "删除将遵循插件设置的并发数与 503 自动退避重试策略，并写入宿主活动日志。",
+        bodyHTML,
+        footHTML: `<span style="font-size:12px;color:var(--muted);">共 ${C.formatCount(list.length)} 项</span>
+          <div class="row-actions">
+            <button type="button" class="btn" id="pbDelCancel">取消</button>
+            <button type="button" class="btn btn-danger" id="pbDelConfirm">确认删除 (${C.formatCount(list.length)})</button>
+          </div>`,
+        onMount: (_, foot) => {
+          foot.querySelector("#pbDelCancel").addEventListener("click", closeModal);
+          foot.querySelector("#pbDelConfirm").addEventListener("click", async (ev) => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            const ids = list.map((it) => it.itemId);
+            const batchSize = 200;
+            let totalDeleted = 0;
+            let totalFailed = 0;
+            let firstErr = "";
+            try {
+              for (let i = 0; i < ids.length; i += batchSize) {
+                const chunk = ids.slice(i, i + batchSize);
+                btn.textContent = ids.length > batchSize
+                  ? `删除中 (${Math.min(i + chunk.length, ids.length)}/${ids.length})…`
+                  : "删除中…";
+                const res = await C.api("./api/probe-failures/delete", {
+                  method: "POST",
+                  body: { items: chunk, confirm: true },
+                });
+                const failedSet = new Set((res.failedItems || []).map((x) => x.itemId));
+                chunk.forEach((id) => { if (!failedSet.has(id)) f.selected.delete(id); });
+                totalDeleted += C.num(res.deletedCount);
+                totalFailed += C.num(res.failedCount);
+                if (!firstErr && res.failedItems && res.failedItems.length) {
+                  firstErr = res.failedItems[0].error || "";
+                }
+              }
+              closeModal();
+              const failHint = totalFailed > 0
+                ? `，失败 ${totalFailed} 个${firstErr ? `（${firstErr}）` : ""}`
+                : "";
+              C.toast(`删除完成：成功 ${totalDeleted} 个${failHint}`);
+              await loadBootstrap(true);
+              await renderProbeView();
+            } catch (err) {
+              C.toast(err.message);
+              btn.disabled = false;
+              btn.textContent = `确认删除 (${C.formatCount(list.length)})`;
+            }
+          });
+        },
+      });
+    };
+
+    if ($("pbSelectAll")) {
+      $("pbSelectAll").addEventListener("change", (e) => {
+        const checked = e.target.checked;
+        selectableItems.forEach((it) => {
+          if (checked) f.selected.set(it.itemId, it);
+          else f.selected.delete(it.itemId);
+        });
+        $("view").querySelectorAll("input[data-pb-chk]").forEach((cb) => {
+          if (!cb.disabled) cb.checked = checked;
+        });
+        syncSelectionUI();
+      });
+    }
+
+    $("view").querySelectorAll("input[data-pb-chk]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const id = cb.dataset.pbChk;
+        const item = itemById.get(id);
+        if (cb.checked && item) f.selected.set(id, item);
+        else f.selected.delete(id);
+        syncSelectionUI();
+      });
+    });
+
+    if ($("pbClearSel")) {
+      $("pbClearSel").addEventListener("click", () => {
+        f.selected.clear();
+        renderProbeView();
+      });
+    }
+
+    if ($("pbBatchDel")) {
+      $("pbBatchDel").addEventListener("click", () => {
+        openProbeDeleteModal(Array.from(f.selected.values()));
+      });
+    }
+
+    $("view").querySelectorAll("button[data-pb-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = itemById.get(btn.dataset.pbDel);
+        if (item) openProbeDeleteModal([item]);
+      });
+    });
+
+    $("view").querySelectorAll("button[data-pb-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cat = btn.dataset.pbCat || "";
+        if (!cat || cat === "未分类") return;
+        f.category = f.category === cat ? "" : cat;
+        resetAndReload();
+      });
+    });
 
     $("pbScopeSeg").querySelectorAll("button").forEach((btn) => {
       btn.addEventListener("click", () => { f.scope = btn.dataset.val; resetAndReload(); });

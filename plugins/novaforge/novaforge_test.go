@@ -873,3 +873,69 @@ func TestProbeFailuresUnsupportedHostGracefulDegrade(t *testing.T) {
 		t.Fatalf("expected graceful degrade supported=false, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
 }
+
+func TestDeleteProbeFailuresAPI(t *testing.T) {
+	var deletedMu sync.Mutex
+	deleted := make([]string, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Emby-Token") != "test-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/emby/Items/") {
+			id := strings.TrimPrefix(r.URL.Path, "/emby/Items/")
+			deletedMu.Lock()
+			deleted = append(deleted, id)
+			deletedMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	app := newApplication()
+	app.store = st
+	app.setConfig(sdk.Config{"serverUrl": srv.URL, "serverApiKey": "test-key"})
+	routes := app.routes()
+	admin := &sdk.User{ID: "u1", Name: "admin", IsAdmin: true}
+
+	// 1. 缺少 confirm 应返回 400
+	noConfirm := routes["POST /novaforge/api/probe-failures/delete"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Body:    []byte(`{"items":["item1"]}`),
+	})
+	if noConfirm.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 without confirm, got %d", noConfirm.Status)
+	}
+
+	// 2. 正常批量删除（自动去重 + 过滤非法 ID）
+	okResp := routes["POST /novaforge/api/probe-failures/delete"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Body:    []byte(`{"items":["item1","item2","item1","../bad"],"confirm":true}`),
+	})
+	if okResp.Status != http.StatusOK {
+		t.Fatalf("delete probe failures status=%d body=%s", okResp.Status, string(okResp.Body))
+	}
+	var res struct {
+		DeletedCount int `json:"deletedCount"`
+		FailedCount  int `json:"failedCount"`
+	}
+	if err := json.Unmarshal(okResp.Body, &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if res.DeletedCount != 2 || res.FailedCount != 0 {
+		t.Fatalf("unexpected delete result: %+v", res)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("expected 2 host delete calls, got %v", deleted)
+	}
+}
