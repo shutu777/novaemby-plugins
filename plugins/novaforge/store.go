@@ -103,6 +103,15 @@ func (s *store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_dup_type ON duplicate_media(type)`,
 		`CREATE INDEX IF NOT EXISTS idx_dup_lib ON duplicate_media(library_name)`,
 
+		`CREATE TABLE IF NOT EXISTS library_snapshot (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			movie_count INTEGER NOT NULL DEFAULT 0,
+			series_count INTEGER NOT NULL DEFAULT 0,
+			episode_count INTEGER NOT NULL DEFAULT 0,
+			libraries_json TEXT NOT NULL DEFAULT '[]',
+			updated_at TEXT NOT NULL DEFAULT ''
+		)`,
+
 		`CREATE TABLE IF NOT EXISTS scan_logs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			module TEXT NOT NULL,
@@ -131,19 +140,40 @@ func (s *store) PruneStaleMediaCache(syncStamp string) error {
 	return err
 }
 
-// ClearAll 清空所有本地缓存与分析结果（不删日志）。
+// ClearAll 清空所有本地扫描结果与快照（不删日志）。
 func (s *store) ClearAll() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"media_cache", "scrape_anomalies", "duplicate_media"} {
+	for _, tbl := range []string{"media_cache", "library_snapshot", "scrape_anomalies", "duplicate_media"} {
 		if _, err := tx.Exec("DELETE FROM " + tbl); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// SaveSnapshot 保存宿主实时统计与各媒体库轻量计数快照（极小体积，避免存储 46 万行全量明细）。
+func (s *store) SaveSnapshot(counts ItemCounts, libs []LibraryCount, updatedAt string) error {
+	if libs == nil {
+		libs = []LibraryCount{}
+	}
+	b, err := json.Marshal(libs)
+	if err != nil {
+		b = []byte("[]")
+	}
+	_, err = s.db.Exec(`INSERT INTO library_snapshot (id, movie_count, series_count, episode_count, libraries_json, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			movie_count=excluded.movie_count,
+			series_count=excluded.series_count,
+			episode_count=excluded.episode_count,
+			libraries_json=excluded.libraries_json,
+			updated_at=excluded.updated_at`,
+		counts.MovieCount, counts.SeriesCount, counts.EpisodeCount, string(b), updatedAt)
+	return err
 }
 
 // UpsertMediaBatch 批量写入媒体缓存（每页一个事务，保证 40 万+ 条目写入高效且低内存）。
@@ -199,69 +229,90 @@ func (s *store) UpsertMediaBatch(items []MediaItem) error {
 	return tx.Commit()
 }
 
-// CacheStats 汇总缓存统计与各媒体库分布。
+// CacheStats 优先读取极速直扫后的轻量快照并叠加实时异常/重复计数；无快照时兼容读取旧 media_cache。
 func (s *store) CacheStats() (CacheStats, error) {
 	st := CacheStats{Libraries: make([]LibraryCount, 0)}
-	row := s.db.QueryRow(`SELECT
-		COUNT(*),
-		COALESCE(SUM(CASE WHEN type='Movie' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN type='Series' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN type='Episode' THEN 1 ELSE 0 END), 0),
-		COALESCE(MAX(cached_at), '')
-	FROM media_cache`)
-	if err := row.Scan(&st.TotalItems, &st.MovieCount, &st.SeriesCount, &st.EpisodeCount, &st.LastSyncAt); err != nil {
-		return st, err
-	}
 
-	// 各媒体库分布
-	rows, err := s.db.Query(`SELECT
-		CASE WHEN library_name = '' THEN '未分组' ELSE library_name END AS lib,
-		COUNT(*),
-		COALESCE(SUM(CASE WHEN type='Movie' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN type='Series' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN type='Episode' THEN 1 ELSE 0 END), 0)
-	FROM media_cache
-	GROUP BY lib
-	ORDER BY COUNT(*) DESC, lib ASC`)
-	if err != nil {
-		return st, err
+	var libsJSON string
+	err := s.db.QueryRow(`SELECT movie_count, series_count, episode_count, libraries_json, updated_at
+		FROM library_snapshot WHERE id = 1`).Scan(&st.MovieCount, &st.SeriesCount, &st.EpisodeCount, &libsJSON, &st.LastSyncAt)
+	if err == nil {
+		st.TotalItems = st.MovieCount + st.SeriesCount + st.EpisodeCount
+		if libsJSON != "" {
+			_ = json.Unmarshal([]byte(libsJSON), &st.Libraries)
+		}
+		if st.Libraries == nil {
+			st.Libraries = make([]LibraryCount, 0)
+		}
+	} else {
+		row := s.db.QueryRow(`SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN type='Movie' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type='Series' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type='Episode' THEN 1 ELSE 0 END), 0),
+			COALESCE(MAX(cached_at), '')
+		FROM media_cache`)
+		if scanErr := row.Scan(&st.TotalItems, &st.MovieCount, &st.SeriesCount, &st.EpisodeCount, &st.LastSyncAt); scanErr != nil {
+			return st, scanErr
+		}
+		if st.TotalItems > 0 {
+			rows, qErr := s.db.Query(`SELECT
+				CASE WHEN library_name = '' THEN '未分组' ELSE library_name END AS lib,
+				COUNT(*),
+				COALESCE(SUM(CASE WHEN type='Movie' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN type='Series' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN type='Episode' THEN 1 ELSE 0 END), 0)
+			FROM media_cache
+			GROUP BY lib
+			ORDER BY COUNT(*) DESC, lib ASC`)
+			if qErr == nil {
+				for rows.Next() {
+					var lc LibraryCount
+					if rows.Scan(&lc.Name, &lc.Total, &lc.Movies, &lc.Series, &lc.Episodes) == nil {
+						st.Libraries = append(st.Libraries, lc)
+					}
+				}
+				rows.Close()
+			}
+		}
 	}
-	defer rows.Close()
 
 	libIdx := map[string]int{}
-	for rows.Next() {
-		var lc LibraryCount
-		if err := rows.Scan(&lc.Name, &lc.Total, &lc.Movies, &lc.Series, &lc.Episodes); err != nil {
-			return st, err
+	for i := range st.Libraries {
+		st.Libraries[i].AnomalyCount = 0
+		st.Libraries[i].DupGroups = 0
+		libIdx[st.Libraries[i].Name] = i
+	}
+	ensureLib := func(name string) int {
+		if idx, ok := libIdx[name]; ok {
+			return idx
 		}
-		libIdx[lc.Name] = len(st.Libraries)
-		st.Libraries = append(st.Libraries, lc)
+		idx := len(st.Libraries)
+		st.Libraries = append(st.Libraries, LibraryCount{Name: name})
+		libIdx[name] = idx
+		return idx
 	}
 
-	// 补充各库异常数
+	// 实时补充各库异常数
 	if aRows, err := s.db.Query(`SELECT CASE WHEN library_name = '' THEN '未分组' ELSE library_name END AS lib, COUNT(*) FROM scrape_anomalies GROUP BY lib`); err == nil {
 		defer aRows.Close()
 		for aRows.Next() {
 			var lib string
 			var cnt int64
 			if aRows.Scan(&lib, &cnt) == nil {
-				if idx, ok := libIdx[lib]; ok {
-					st.Libraries[idx].AnomalyCount = cnt
-				}
+				st.Libraries[ensureLib(lib)].AnomalyCount = cnt
 			}
 		}
 	}
 
-	// 补充各库重复组数
+	// 实时补充各库重复组数
 	if dRows, err := s.db.Query(`SELECT CASE WHEN library_name = '' THEN '未分组' ELSE library_name END AS lib, COUNT(DISTINCT group_key) FROM duplicate_media GROUP BY lib`); err == nil {
 		defer dRows.Close()
 		for dRows.Next() {
 			var lib string
 			var cnt int64
 			if dRows.Scan(&lib, &cnt) == nil {
-				if idx, ok := libIdx[lib]; ok {
-					st.Libraries[idx].DupGroups = cnt
-				}
+				st.Libraries[ensureLib(lib)].DupGroups = cnt
 			}
 		}
 	}

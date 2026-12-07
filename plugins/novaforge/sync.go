@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jenley/novaemby-plugins/sdk"
@@ -15,6 +17,7 @@ import (
 const (
 	maxEnrichSizeItems = 5000
 	autoScanCooldown   = 5 * time.Minute
+	scanConcurrency    = 4
 )
 
 type syncManager struct {
@@ -45,10 +48,22 @@ func (m *syncManager) stop() {
 	}
 }
 
-func (a *application) startBackgroundSync(h *sdk.Host, analyzeAfter bool) (SyncState, error) {
+func normalizeScanMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "scrape", "scrape_anomaly":
+		return "scrape"
+	case "duplicate", "duplicate_media":
+		return "duplicate"
+	default:
+		return "all"
+	}
+}
+
+func (a *application) startBackgroundScan(h *sdk.Host, mode string) (SyncState, error) {
 	if _, err := a.novaClient(); err != nil {
 		return a.syncMgr.snapshot(), err
 	}
+	mode = normalizeScanMode(mode)
 
 	a.syncMgr.mu.Lock()
 	if a.syncMgr.state.Running {
@@ -60,6 +75,7 @@ func (a *application) startBackgroundSync(h *sdk.Host, analyzeAfter bool) (SyncS
 	a.syncMgr.cancel = cancel
 	a.syncMgr.state = SyncState{
 		Running:   true,
+		Mode:      mode,
 		Phase:     "libraries",
 		StartedAt: a.clk.nowStamp(),
 	}
@@ -68,7 +84,7 @@ func (a *application) startBackgroundSync(h *sdk.Host, analyzeAfter bool) (SyncS
 
 	go func() {
 		defer cancel()
-		_, _ = a.executeSync(ctx, h, analyzeAfter, nil)
+		_, _ = a.executeFastScan(ctx, h, mode, nil)
 	}()
 	return st, nil
 }
@@ -82,35 +98,46 @@ func (a *application) runSyncTask(ctx context.Context, h *sdk.Host, progress fun
 	a.syncMgr.mu.Lock()
 	if a.syncMgr.state.Running {
 		a.syncMgr.mu.Unlock()
-		return "", sdk.Skip("已有同步任务正在运行")
+		return "", sdk.Skip("已有巡检任务正在运行")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	a.syncMgr.cancel = cancel
 	a.syncMgr.state = SyncState{
 		Running:   true,
+		Mode:      "all",
 		Phase:     "libraries",
 		StartedAt: a.clk.nowStamp(),
 	}
 	a.syncMgr.mu.Unlock()
 	defer cancel()
 
-	return a.executeSync(runCtx, h, true, progress)
+	return a.executeFastScan(runCtx, h, "all", progress)
 }
 
-func (a *application) executeSync(ctx context.Context, h *sdk.Host, analyzeAfter bool, progress func(float64)) (string, error) {
+// executeFastScan 极速直扫引擎：
+//   - 彻底抛弃“先同步 46 万条到 SQLite 再分析”的老旧流程；
+//   - 刮削异常：仅 4 并发直扫 Movie+Series（跳过 43 万 Episode），数秒出结果；
+//   - 重复媒体：电影 4 并发直扫 Movie + 剧集优先直扫容器挂载 STRM/视频目录（不可读时自动回退并发 API），
+//     仅对检出的重复剧集按需反查 Nova 条目 ID 与精准文件大小。
+func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode string, progress func(float64)) (string, error) {
+	started := time.Now()
+	mode = normalizeScanMode(mode)
+
 	finishErr := func(err error) (string, error) {
 		msg := err.Error()
 		now := a.clk.nowStamp()
+		dur := time.Since(started).Milliseconds()
 		a.syncMgr.mu.Lock()
 		a.syncMgr.state.Running = false
 		a.syncMgr.state.Phase = "error"
+		a.syncMgr.state.DurationMs = dur
 		a.syncMgr.state.FinishedAt = now
 		a.syncMgr.state.LastError = msg
 		a.syncMgr.cancel = nil
 		a.syncMgr.mu.Unlock()
 		_ = a.store.InsertScanLog("sync", "error", 0, 0, msg, now)
 		if h != nil {
-			h.Warn("媒体库同步失败", "error", msg)
+			h.Warn("媒体库巡检失败", "mode", mode, "error", msg)
 		}
 		return "", err
 	}
@@ -120,29 +147,6 @@ func (a *application) executeSync(ctx context.Context, h *sdk.Host, analyzeAfter
 		return finishErr(err)
 	}
 
-	// 1. 估算总条目数（NovaEmby 0.17.73 Items/Counts）
-	var estimate int
-	if counts, err := client.ItemCounts(ctx); err == nil {
-		estimate = int(counts.TotalMedia())
-	}
-	a.syncMgr.mu.Lock()
-	a.syncMgr.state.TotalEstimate = estimate
-	a.syncMgr.state.Phase = "libraries"
-	a.syncMgr.mu.Unlock()
-
-	// 2. 获取媒体库列表（仅服务端内部用于分库遍历）
-	folders, err := client.VirtualFolders(ctx)
-	if err != nil {
-		return finishErr(fmt.Errorf("获取媒体库列表失败: %w", err))
-	}
-
-	a.syncMgr.mu.Lock()
-	a.syncMgr.state.Phase = "items"
-	a.syncMgr.mu.Unlock()
-
-	// 使用本次同步唯一时间戳，待全部媒体库流式写入成功后再清理陈旧行，避免中途失败清空已有缓存
-	nowStamp := a.clk.nowStamp()
-	processed := 0
 	reportProgress := func(pct float64) {
 		if progress != nil {
 			if pct < 0 {
@@ -155,7 +159,24 @@ func (a *application) executeSync(ctx context.Context, h *sdk.Host, analyzeAfter
 		}
 	}
 
-	// 过滤出有效媒体库 ID
+	// 1. 获取宿主实时统计与媒体库列表
+	counts, err := client.ItemCounts(ctx)
+	if err != nil {
+		return finishErr(fmt.Errorf("获取媒体库统计失败: %w", err))
+	}
+	folders, err := client.VirtualFolders(ctx)
+	if err != nil {
+		return finishErr(fmt.Errorf("获取媒体库列表失败: %w", err))
+	}
+
+	estimate := int(counts.MovieCount + counts.SeriesCount)
+	if mode != "scrape" {
+		estimate = int(counts.TotalMedia())
+	}
+	a.syncMgr.mu.Lock()
+	a.syncMgr.state.TotalEstimate = estimate
+	a.syncMgr.mu.Unlock()
+
 	var validFolders []VirtualFolder
 	for _, vf := range folders {
 		if vf.EffectiveID() != "" {
@@ -163,106 +184,347 @@ func (a *application) executeSync(ctx context.Context, h *sdk.Host, analyzeAfter
 		}
 	}
 
-	syncTypes := "Movie,Series,Episode"
-	handlePage := func(libID, libName string) func([]hostMediaItem, int) error {
-		return func(raw []hostMediaItem, _ int) error {
-			batch := make([]MediaItem, 0, len(raw))
-			for _, it := range raw {
-				if it.ID == "" {
-					continue
-				}
-				batch = append(batch, it.toMediaItem(libID, libName, nowStamp))
-			}
-			if err := a.store.UpsertMediaBatch(batch); err != nil {
-				return err
-			}
-			processed += len(batch)
-			a.syncMgr.mu.Lock()
-			a.syncMgr.state.ProcessedItems = processed
-			a.syncMgr.mu.Unlock()
-			if estimate > 0 {
-				pct := float64(processed) * 80.0 / float64(estimate)
-				if pct > 80 {
-					pct = 80
-				}
-				reportProgress(pct)
-			}
-			return nil
+	nowStamp := a.clk.nowStamp()
+	var processed atomic.Int64
+	updateProcessed := func(delta int64, libName string) {
+		cur := int(processed.Add(delta))
+		a.syncMgr.mu.Lock()
+		a.syncMgr.state.ProcessedItems = cur
+		if libName != "" {
+			a.syncMgr.state.CurrentLibrary = libName
 		}
+		a.syncMgr.mu.Unlock()
 	}
 
-	if len(validFolders) > 0 {
-		for _, vf := range validFolders {
-			if err := ctx.Err(); err != nil {
-				return finishErr(err)
+	// 保存全局与分库快照（毫秒级轻量表，不存 46 万行全量明细）
+	libCounts := make([]LibraryCount, 0, len(validFolders))
+	for _, vf := range validFolders {
+		libCounts = append(libCounts, LibraryCount{Name: strings.TrimSpace(vf.Name)})
+	}
+	libCountMu := sync.Mutex{}
+	libCountMap := map[string]*LibraryCount{}
+	for i := range libCounts {
+		libCountMap[libCounts[i].Name] = &libCounts[i]
+	}
+
+	var (
+		scrapeRes     AnalysisResult
+		dupRes        AnalysisResult
+		usedFS        bool
+		movieCache    []MediaItem
+		movieCacheMu  sync.Mutex
+	)
+
+	// 2. 刮削异常极速直扫（仅拉 Movie,Series，跳过 43 万 Episode；若 mode=="all" 则同时缓存 Movie 供重复检测复用，避免重复拉取！）
+	if mode == "all" || mode == "scrape" {
+		a.syncMgr.mu.Lock()
+		a.syncMgr.state.Phase = "scrape"
+		a.syncMgr.state.CurrentLibrary = "并发直扫电影与剧集元数据"
+		a.syncMgr.mu.Unlock()
+		reportProgress(10)
+
+		var anomaliesMu sync.Mutex
+		var anomalies []ScrapeAnomaly
+		var totalScrapeScanned atomic.Int64
+
+		scanFolderScrape := func(vf VirtualFolder) error {
+			libID := vf.EffectiveID()
+			libName := strings.TrimSpace(vf.Name)
+			return client.StreamItems(ctx, libID, "Movie,Series", func(raw []hostMediaItem, _ int) error {
+				localAnom := make([]ScrapeAnomaly, 0)
+				localMovies := make([]MediaItem, 0)
+				var mvCnt, srCnt int64
+				for _, it := range raw {
+					if it.ID == "" {
+						continue
+					}
+					m := it.toMediaItem(libID, libName, nowStamp)
+					if m.Type != "Movie" && m.Type != "Series" {
+						continue
+					}
+					if m.Type == "Movie" {
+						mvCnt++
+						if mode == "all" {
+							localMovies = append(localMovies, m)
+						}
+					} else if m.Type == "Series" {
+						srCnt++
+					}
+					missingPoster := !m.HasPoster
+					hasTmdb := providerID(m.ProviderIDs, "Tmdb") != ""
+					hasImdb := providerID(m.ProviderIDs, "Imdb") != ""
+					if missingPoster || (!hasTmdb && !hasImdb) {
+						localAnom = append(localAnom, ScrapeAnomaly{
+							ItemID:          m.ItemID,
+							Name:            m.Name,
+							Type:            m.Type,
+							MissingPoster:   missingPoster,
+							MissingProvider: !hasTmdb && !hasImdb,
+							Path:            m.Path,
+							LibraryName:     libName,
+							CreatedAt:       nowStamp,
+						})
+					}
+				}
+				totalScrapeScanned.Add(int64(len(raw)))
+				updateProcessed(int64(len(raw)), libName)
+
+				if len(localAnom) > 0 {
+					anomaliesMu.Lock()
+					anomalies = append(anomalies, localAnom...)
+					anomaliesMu.Unlock()
+				}
+				if len(localMovies) > 0 {
+					movieCacheMu.Lock()
+					movieCache = append(movieCache, localMovies...)
+					movieCacheMu.Unlock()
+				}
+				if libName != "" {
+					libCountMu.Lock()
+					if lc := libCountMap[libName]; lc != nil {
+						lc.Movies += mvCnt
+						lc.Series += srCnt
+						lc.Total += mvCnt + srCnt
+					}
+					libCountMu.Unlock()
+				}
+				return nil
+			})
+		}
+
+		if err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, scanFolderScrape); err != nil {
+			return finishErr(fmt.Errorf("刮削异常直扫失败: %w", err))
+		}
+		if err := a.store.replaceScrapeAnomalies(anomalies); err != nil {
+			return finishErr(fmt.Errorf("写入刮削异常失败: %w", err))
+		}
+		scrapeRes = AnalysisResult{
+			TotalScanned: int(totalScrapeScanned.Load()),
+			AnomalyCount: len(anomalies),
+		}
+		_ = a.store.InsertScanLog("scrape_anomaly", "ok", scrapeRes.TotalScanned, scrapeRes.AnomalyCount,
+			fmt.Sprintf("极速直扫电影/剧集，耗时 %.1fs", time.Since(started).Seconds()), a.clk.nowStamp())
+		reportProgress(45)
+	}
+
+	// 3. 重复媒体极速直扫（电影 API 并发直扫 + 剧集优先容器挂载 STRM 目录直扫，不可读时自动回退并发 API）
+	if mode == "all" || mode == "duplicate" {
+		dupStart := time.Now()
+		a.syncMgr.mu.Lock()
+		a.syncMgr.state.Phase = "duplicate"
+		a.syncMgr.state.CurrentLibrary = "直扫重复电影与挂载 STRM 剧集"
+		a.syncMgr.mu.Unlock()
+
+		// 3a. 若单独运行重复扫描，先并发拉取 Movie
+		if mode == "duplicate" {
+			err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, func(vf VirtualFolder) error {
+				if strings.EqualFold(vf.CollectionType, "tvshows") {
+					return nil
+				}
+				libID := vf.EffectiveID()
+				libName := strings.TrimSpace(vf.Name)
+				return client.StreamItems(ctx, libID, "Movie", func(raw []hostMediaItem, _ int) error {
+					local := make([]MediaItem, 0, len(raw))
+					for _, it := range raw {
+						if it.ID != "" {
+							local = append(local, it.toMediaItem(libID, libName, nowStamp))
+						}
+					}
+					updateProcessed(int64(len(local)), libName)
+					movieCacheMu.Lock()
+					movieCache = append(movieCache, local...)
+					movieCacheMu.Unlock()
+					return nil
+				})
+			})
+			if err != nil {
+				return finishErr(fmt.Errorf("直扫电影失败: %w", err))
+			}
+		}
+
+		var allDups []DuplicateMedia
+		var dupsMu sync.Mutex
+		var dupScanned atomic.Int64
+		dupScanned.Add(int64(len(movieCache)))
+
+		movieDups := detectDuplicateMovies(movieCache, nowStamp)
+		allDups = append(allDups, movieDups...)
+		movieCache = nil
+
+		// 3b. 剧集单集：优先直扫挂载目录（极速！），目录不可读时自动回退 API
+		var fsUsedAtomic atomic.Bool
+		err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, func(vf VirtualFolder) error {
+			if strings.EqualFold(vf.CollectionType, "movies") {
+				return nil
 			}
 			libID := vf.EffectiveID()
 			libName := strings.TrimSpace(vf.Name)
-			a.syncMgr.mu.Lock()
-			a.syncMgr.state.CurrentLibrary = libName
-			a.syncMgr.mu.Unlock()
 
-			if err := client.StreamItems(ctx, libID, syncTypes, handlePage(libID, libName)); err != nil {
-				return finishErr(fmt.Errorf("同步媒体库「%s」失败: %w", libName, err))
+			var readableRoots []string
+			for _, loc := range vf.Locations {
+				if isReadableDir(loc) {
+					readableRoots = append(readableRoots, loc)
+				}
+			}
+
+			if len(readableRoots) > 0 {
+				fsUsedAtomic.Store(true)
+				a.syncMgr.mu.Lock()
+				a.syncMgr.state.Engine = "fs+api"
+				a.syncMgr.mu.Unlock()
+
+				scanned, fsGroups, err := scanLibraryEpisodesFS(ctx, readableRoots, libName)
+				if err != nil {
+					return err
+				}
+				dupScanned.Add(int64(scanned))
+				updateProcessed(int64(scanned), libName+" (本地直扫)")
+
+				if libName != "" {
+					libCountMu.Lock()
+					if lc := libCountMap[libName]; lc != nil {
+						lc.Episodes += int64(scanned)
+						lc.Total += int64(scanned)
+					}
+					libCountMu.Unlock()
+				}
+
+				if len(fsGroups) > 0 {
+					a.syncMgr.mu.Lock()
+					a.syncMgr.state.Phase = "resolve"
+					a.syncMgr.state.CurrentLibrary = libName + "（反查重复条目 ID 与体积）"
+					a.syncMgr.mu.Unlock()
+					resolved := resolveFSDuplicatesWithNova(ctx, client, fsGroups, nowStamp)
+					if len(resolved) > 0 {
+						dupsMu.Lock()
+						allDups = append(allDups, resolved...)
+						dupsMu.Unlock()
+					}
+				}
+				return nil
+			}
+
+			// 回退：挂载目录不可读，使用宿主回环接口拉取该库单集
+			bySeries := make(map[string][]MediaItem)
+			seriesNames := make(map[string]string)
+			var epCnt int64
+			err := client.StreamItems(ctx, libID, "Episode", func(raw []hostMediaItem, _ int) error {
+				for _, it := range raw {
+					if it.ID == "" || it.SeriesID == "" {
+						continue
+					}
+					m := it.toMediaItem(libID, libName, nowStamp)
+					bySeries[m.SeriesID] = append(bySeries[m.SeriesID], m)
+					if m.SeriesName != "" && seriesNames[m.SeriesID] == "" {
+						seriesNames[m.SeriesID] = m.SeriesName
+					}
+				}
+				epCnt += int64(len(raw))
+				dupScanned.Add(int64(len(raw)))
+				updateProcessed(int64(len(raw)), libName)
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			if libName != "" {
+				libCountMu.Lock()
+				if lc := libCountMap[libName]; lc != nil {
+					lc.Episodes += epCnt
+					lc.Total += epCnt
+				}
+				libCountMu.Unlock()
+			}
+			var localDups []DuplicateMedia
+			for sid, eps := range bySeries {
+				localDups = append(localDups, detectDuplicateSeriesEpisodes(eps, seriesNames[sid], nowStamp)...)
+			}
+			if len(localDups) > 0 {
+				dupsMu.Lock()
+				allDups = append(allDups, localDups...)
+				dupsMu.Unlock()
+			}
+			return nil
+		})
+		if err != nil {
+			return finishErr(fmt.Errorf("重复媒体直扫失败: %w", err))
+		}
+		usedFS = fsUsedAtomic.Load()
+		reportProgress(82)
+
+		// 3c. 为尚未获取到精确文件大小的重复项按需补查 MediaSources[0].Size
+		needSizeIDs := make([]string, 0)
+		seenID := map[string]struct{}{}
+		for _, d := range allDups {
+			if d.FileSize == 0 && d.ItemID != "" && validateItemID(d.ItemID) == nil {
+				if _, ok := seenID[d.ItemID]; !ok {
+					seenID[d.ItemID] = struct{}{}
+					needSizeIDs = append(needSizeIDs, d.ItemID)
+				}
 			}
 		}
-	} else {
-		a.syncMgr.mu.Lock()
-		a.syncMgr.state.CurrentLibrary = "全部媒体库"
-		a.syncMgr.mu.Unlock()
-		if err := client.StreamItems(ctx, "", syncTypes, handlePage("", "")); err != nil {
-			return finishErr(fmt.Errorf("全库同步失败: %w", err))
-		}
-	}
-
-	if err := a.store.PruneStaleMediaCache(nowStamp); err != nil {
-		return finishErr(fmt.Errorf("清理陈旧缓存条目失败: %w", err))
-	}
-
-	var scrapeRes, dupRes AnalysisResult
-	if analyzeAfter {
-		a.syncMgr.mu.Lock()
-		a.syncMgr.state.Phase = "analyze"
-		a.syncMgr.state.CurrentLibrary = "正在分析刮削异常与重复媒体"
-		a.syncMgr.mu.Unlock()
-		reportProgress(85)
-
-		var err error
-		scrapeRes, err = a.store.AnalyzeScrapeAnomaliesFromCache(a.clk.nowStamp())
-		if err != nil {
-			return finishErr(fmt.Errorf("分析刮削异常失败: %w", err))
-		}
-		var needSizeIDs []string
-		dupRes, needSizeIDs, err = a.store.AnalyzeDuplicateMediaFromCache(a.clk.nowStamp())
-		if err != nil {
-			return finishErr(fmt.Errorf("分析重复媒体失败: %w", err))
-		}
-		reportProgress(92)
-
-		// Stage 2：仅为重复条目补查精准文件大小（避免 40 万+ 全量拉取 MediaSources）
 		if len(needSizeIDs) > 0 {
 			if len(needSizeIDs) > maxEnrichSizeItems {
 				needSizeIDs = needSizeIDs[:maxEnrichSizeItems]
 			}
 			if sizes, err := client.FetchItemSizes(ctx, needSizeIDs); err == nil && len(sizes) > 0 {
-				_ = a.store.UpdateItemSizes(sizes)
+				for i := range allDups {
+					if sz, ok := sizes[allDups[i].ItemID]; ok && sz > 0 {
+						allDups[i].FileSize = sz
+					}
+				}
 			}
 		}
+
+		if err := a.store.replaceDuplicates(allDups); err != nil {
+			return finishErr(fmt.Errorf("写入重复媒体失败: %w", err))
+		}
+
+		groupSet := map[string]struct{}{}
+		for _, d := range allDups {
+			groupSet[d.GroupKey] = struct{}{}
+		}
+		dupRes = AnalysisResult{
+			TotalScanned: int(dupScanned.Load()),
+			AnomalyCount: len(allDups),
+			GroupCount:   len(groupSet),
+		}
+		engineLabel := "回环并发直扫"
+		if usedFS {
+			engineLabel = "挂载目录极速直扫 + Nova 反查"
+		}
+		_ = a.store.InsertScanLog("duplicate_media", "ok", dupRes.TotalScanned, dupRes.GroupCount,
+			fmt.Sprintf("%s，耗时 %.1fs", engineLabel, time.Since(dupStart).Seconds()), a.clk.nowStamp())
+		reportProgress(95)
 	}
 
+	// 4. 更新轻量快照（总览直接读取，零 46 万行 SQLite 膨胀）
+	_ = a.store.SaveSnapshot(counts, libCounts, a.clk.nowStamp())
+
+	durMs := time.Since(started).Milliseconds()
 	doneAt := a.clk.nowStamp()
-	summary := fmt.Sprintf("同步 %d 条媒体", processed)
-	if analyzeAfter {
-		summary = fmt.Sprintf("同步 %d 条媒体；发现 %d 条刮削异常、%d 组重复媒体",
-			processed, scrapeRes.AnomalyCount, dupRes.GroupCount)
+	engine := "api"
+	if usedFS {
+		engine = "fs+api"
 	}
-	_ = a.store.InsertScanLog("sync", "ok", processed, scrapeRes.AnomalyCount+dupRes.GroupCount, summary, doneAt)
+
+	var summary string
+	switch mode {
+	case "scrape":
+		summary = fmt.Sprintf("直扫 %d 条电影/剧集，发现 %d 条刮削异常（%.1fs）", scrapeRes.TotalScanned, scrapeRes.AnomalyCount, float64(durMs)/1000)
+	case "duplicate":
+		summary = fmt.Sprintf("直扫 %d 条媒体，发现 %d 组重复（%.1fs）", dupRes.TotalScanned, dupRes.GroupCount, float64(durMs)/1000)
+	default:
+		summary = fmt.Sprintf("极速巡检完成：刮削异常 %d 条、重复媒体 %d 组（耗时 %.1fs）", scrapeRes.AnomalyCount, dupRes.GroupCount, float64(durMs)/1000)
+	}
+	_ = a.store.InsertScanLog("sync", "ok", int(processed.Load()), scrapeRes.AnomalyCount+dupRes.GroupCount, summary, doneAt)
 
 	a.syncMgr.mu.Lock()
 	a.syncMgr.state.Running = false
+	a.syncMgr.state.Engine = engine
 	a.syncMgr.state.Phase = "done"
 	a.syncMgr.state.CurrentLibrary = ""
-	a.syncMgr.state.ProcessedItems = processed
+	a.syncMgr.state.DurationMs = durMs
 	a.syncMgr.state.FinishedAt = doneAt
 	a.syncMgr.state.LastError = ""
 	a.syncMgr.state.DirtySinceEvent = false
@@ -271,9 +533,148 @@ func (a *application) executeSync(ctx context.Context, h *sdk.Host, analyzeAfter
 
 	reportProgress(100)
 	if h != nil {
-		h.Info("媒体库同步完成", "processed", processed, "anomalies", scrapeRes.AnomalyCount, "duplicateGroups", dupRes.GroupCount)
+		h.Info("NovaForge 极速巡检完成", "mode", mode, "engine", engine, "durationMs", durMs,
+			"anomalies", scrapeRes.AnomalyCount, "duplicateGroups", dupRes.GroupCount)
 	}
 	return summary, nil
+}
+
+// resolveFSDuplicatesWithNova 仅针对文件系统检出的重复剧集，按剧反查 NovaEmby 真实 ItemId 与文件大小。
+func resolveFSDuplicatesWithNova(ctx context.Context, client *novaClient, fsGroups map[string][]fsMediaFile, createdAt string) []DuplicateMedia {
+	// 按剧集目录归并，每部有重复的剧只需查一次 NovaEmby
+	seriesMap := map[string]struct {
+		name   string
+		tmdbID string
+		groups map[string][]fsMediaFile
+	}{}
+	for key, files := range fsGroups {
+		if len(files) < 2 {
+			continue
+		}
+		sDir := files[0].SeriesDir
+		entry := seriesMap[sDir]
+		if entry.groups == nil {
+			entry.name = files[0].SeriesName
+			entry.tmdbID = files[0].SeriesTMDB
+			entry.groups = map[string][]fsMediaFile{}
+		}
+		entry.groups[key] = files
+		seriesMap[sDir] = entry
+	}
+
+	var out []DuplicateMedia
+	for sDir, info := range seriesMap {
+		if ctx.Err() != nil {
+			break
+		}
+		// 1. 找对应的 Nova Series ID
+		var seriesID string
+		var candidates []hostMediaItem
+		if info.tmdbID != "" {
+			candidates, _ = client.FindSeriesByTMDB(ctx, info.tmdbID)
+		}
+		if len(candidates) == 0 && info.name != "" {
+			candidates, _ = client.FindSeriesByName(ctx, info.name)
+		}
+		normDir := filepath.Clean(sDir)
+		for _, c := range candidates {
+			if filepath.Clean(c.Path) == normDir {
+				seriesID = c.ID
+				break
+			}
+		}
+		if seriesID == "" && len(candidates) == 1 {
+			seriesID = candidates[0].ID
+		}
+
+		// 2. 查该剧下的单集（含 MediaSources.Size），建立 Path -> hostMediaItem 映射
+		epByPath := map[string]hostMediaItem{}
+		if seriesID != "" {
+			if eps, err := client.SeriesEpisodesWithSize(ctx, seriesID); err == nil {
+				for _, ep := range eps {
+					if ep.Path != "" {
+						epByPath[filepath.Clean(ep.Path)] = ep
+					}
+				}
+			}
+		}
+
+		// 3. 组装最终 DuplicateMedia 记录（匹配到 Nova 条目则填充真实 ItemId、分辨率与精准大小）
+		for key, files := range info.groups {
+			prefix := "series:" + sDir + ":"
+			seasonEp := strings.TrimPrefix(key, prefix)
+			groupName := strings.TrimSpace(info.name + " " + seasonEp)
+			groupKey := key
+			if seriesID != "" {
+				groupKey = "series:" + seriesID + ":" + seasonEp
+			}
+			matched := make([]DuplicateMedia, 0, len(files))
+			for _, f := range files {
+				if ep, ok := epByPath[filepath.Clean(f.Path)]; ok && ep.ID != "" {
+					sz := ep.effectiveSize()
+					if sz == 0 {
+						sz = f.FileSize
+					}
+					matched = append(matched, DuplicateMedia{
+						GroupKey:    groupKey,
+						GroupName:   groupName,
+						ItemID:      ep.ID,
+						Name:        ep.Name,
+						Type:        "Episode",
+						Path:        ep.Path,
+						LibraryName: f.LibraryName,
+						FileSize:    sz,
+						Width:       ep.Width,
+						Height:      ep.Height,
+						CreatedAt:   createdAt,
+					})
+				}
+			}
+			// 仅保留在 NovaEmby 中实际存在 2+ 条的重复组，确保预览与删除 100% 精确
+			if len(matched) >= 2 {
+				out = append(out, matched...)
+			}
+		}
+	}
+	return out
+}
+
+func runFoldersConcurrent(ctx context.Context, folders []VirtualFolder, concurrency int, fn func(VirtualFolder) error) error {
+	if len(folders) == 0 {
+		return nil
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+
+	for _, vf := range folders {
+		if ctx.Err() != nil {
+			break
+		}
+		vf := vf
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := fn(vf); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // onEvent 处理来自 NovaEmby 宿主的实时事件。
@@ -312,7 +713,7 @@ func (a *application) onEvent(h *sdk.Host, ev sdk.Event) {
 			}
 			a.syncMgr.mu.Unlock()
 			if canRun {
-				_, _ = a.startBackgroundSync(h, true)
+				_, _ = a.startBackgroundScan(h, "all")
 			}
 		}
 	case "metadata.item_ready", "library.created", "library.updated", "library.deleted":
@@ -320,7 +721,6 @@ func (a *application) onEvent(h *sdk.Host, ev sdk.Event) {
 	}
 }
 
-// decodeFlexibleID 兼容事件 JSON 中 ID 为字符串或整数两种编码。
 func decodeFlexibleID(raw json.RawMessage) string {
 	s := strings.TrimSpace(string(raw))
 	if s == "" || s == "null" {
@@ -358,25 +758,6 @@ func (a *application) checkFreshness(ctx context.Context) FreshnessInfo {
 		info.IsStale = true
 	}
 	return info
-}
-
-// enrichDuplicateSizesOnDemand 在手动触发重复媒体分析后补齐重复条目的文件大小。
-func (a *application) enrichDuplicateSizesOnDemand(ctx context.Context, needSizeIDs []string) {
-	if len(needSizeIDs) == 0 {
-		return
-	}
-	client, err := a.novaClient()
-	if err != nil {
-		return
-	}
-	if len(needSizeIDs) > maxEnrichSizeItems {
-		needSizeIDs = needSizeIDs[:maxEnrichSizeItems]
-	}
-	eCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	if sizes, err := client.FetchItemSizes(eCtx, needSizeIDs); err == nil && len(sizes) > 0 {
-		_ = a.store.UpdateItemSizes(sizes)
-	}
 }
 
 // deleteConcurrent 受控并发删除，避免过载宿主并保证结果汇总线程安全。

@@ -195,21 +195,17 @@ func (a *application) syncStatusAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 
 func (a *application) startSyncAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	var body struct {
-		Analyze *bool `json:"analyze"`
+		Mode string `json:"mode"`
 	}
 	if len(r.Body) > 0 {
 		_ = json.Unmarshal(r.Body, &body)
 	}
-	analyze := true
-	if body.Analyze != nil {
-		analyze = *body.Analyze
-	}
-	st, err := a.startBackgroundSync(h, analyze)
+	st, err := a.startBackgroundScan(h, body.Mode)
 	if err != nil {
 		return fail(http.StatusBadRequest, err.Error())
 	}
 	return sdk.JSON(http.StatusAccepted, map[string]any{
-		"message": "同步任务已启动",
+		"message": "极速巡检任务已启动",
 		"sync":    st,
 	})
 }
@@ -254,21 +250,17 @@ func (a *application) testConnectionAPI(_ *sdk.Host, r *sdk.Request) *sdk.Respon
 	})
 }
 
-func (a *application) analyzeScrapeAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+func (a *application) analyzeScrapeAPI(h *sdk.Host, _ *sdk.Request) *sdk.Response {
 	if a.syncMgr.snapshot().Running {
-		return fail(http.StatusConflict, "同步任务正在运行中，请等待同步完成后再分析")
+		return fail(http.StatusConflict, "已有巡检任务正在运行中，请稍候")
 	}
-	stats, err := a.store.CacheStats()
-	if err != nil || stats.TotalItems == 0 {
-		return fail(http.StatusBadRequest, "本地媒体缓存为空，请先执行一次媒体库同步")
-	}
-	res, err := a.store.AnalyzeScrapeAnomaliesFromCache(a.clk.nowStamp())
+	st, err := a.startBackgroundScan(h, "scrape")
 	if err != nil {
-		return fail(http.StatusInternalServerError, "分析刮削异常失败: "+err.Error())
+		return fail(http.StatusBadRequest, err.Error())
 	}
-	return sdk.JSON(http.StatusOK, map[string]any{
-		"result":    res,
-		"freshness": a.checkFreshness(r.Context),
+	return sdk.JSON(http.StatusAccepted, map[string]any{
+		"message": "刮削异常极速直扫已启动",
+		"sync":    st,
 	})
 }
 
@@ -457,24 +449,17 @@ func (a *application) deleteScrapeAnomaliesAPI(h *sdk.Host, r *sdk.Request) *sdk
 	})
 }
 
-func (a *application) analyzeDuplicateAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+func (a *application) analyzeDuplicateAPI(h *sdk.Host, _ *sdk.Request) *sdk.Response {
 	if a.syncMgr.snapshot().Running {
-		return fail(http.StatusConflict, "同步任务正在运行中，请等待同步完成后再分析")
+		return fail(http.StatusConflict, "已有巡检任务正在运行中，请稍候")
 	}
-	stats, err := a.store.CacheStats()
-	if err != nil || stats.TotalItems == 0 {
-		return fail(http.StatusBadRequest, "本地媒体缓存为空，请先执行一次媒体库同步")
-	}
-	res, needSizeIDs, err := a.store.AnalyzeDuplicateMediaFromCache(a.clk.nowStamp())
+	st, err := a.startBackgroundScan(h, "duplicate")
 	if err != nil {
-		return fail(http.StatusInternalServerError, "分析重复媒体失败: "+err.Error())
+		return fail(http.StatusBadRequest, err.Error())
 	}
-	if len(needSizeIDs) > 0 {
-		a.enrichDuplicateSizesOnDemand(r.Context, needSizeIDs)
-	}
-	return sdk.JSON(http.StatusOK, map[string]any{
-		"result":    res,
-		"freshness": a.checkFreshness(r.Context),
+	return sdk.JSON(http.StatusAccepted, map[string]any{
+		"message": "重复媒体极速直扫已启动",
+		"sync":    st,
 	})
 }
 

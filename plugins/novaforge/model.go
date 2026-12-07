@@ -93,13 +93,16 @@ type AnalysisResult struct {
 	GroupCount   int `json:"groupCount,omitempty"`
 }
 
-// SyncState 表示当前后台同步任务的实时状态。
+// SyncState 表示当前后台极速扫描任务的实时状态。
 type SyncState struct {
 	Running         bool   `json:"running"`
-	Phase           string `json:"phase"` // idle / libraries / items / analyze / done / error
+	Mode            string `json:"mode,omitempty"`       // all / scrape / duplicate
+	Engine          string `json:"engine,omitempty"`     // fs+api / api
+	Phase           string `json:"phase"`                // idle / libraries / scrape / duplicate / resolve / done / error
 	CurrentLibrary  string `json:"currentLibrary"`
 	ProcessedItems  int    `json:"processedItems"`
 	TotalEstimate   int    `json:"totalEstimate"`
+	DurationMs      int64  `json:"durationMs,omitempty"`
 	StartedAt       string `json:"startedAt,omitempty"`
 	FinishedAt      string `json:"finishedAt,omitempty"`
 	LastError       string `json:"lastError,omitempty"`

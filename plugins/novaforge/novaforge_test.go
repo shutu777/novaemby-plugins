@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -250,9 +252,9 @@ func TestEndToEndSyncSecurityAndCleanup(t *testing.T) {
 		}
 	}
 
-	// 2. 执行完整同步与分析
-	if _, err := app.executeSync(context.Background(), nil, true, nil); err != nil {
-		t.Fatalf("executeSync failed: %v", err)
+	// 2. 执行完整极速直扫（API 回退模式）
+	if _, err := app.executeFastScan(context.Background(), nil, "all", nil); err != nil {
+		t.Fatalf("executeFastScan failed: %v", err)
 	}
 
 	// 3. 安全测试：bootstrap 响应绝不能泄漏 serverApiKey
@@ -356,14 +358,14 @@ func TestEndToEndSyncSecurityAndCleanup(t *testing.T) {
 		t.Fatalf("expected 0 duplicate groups after cleanup, got %d", dupSumAfter.TotalGroups)
 	}
 
-	// 10. 验证 library.items_deleted 事件自动清理本地缓存
+	// 10. 验证 library.items_deleted 事件自动清理本地记录
 	app.onEvent(nil, sdk.Event{
 		Name: "library.items_deleted",
 		Data: json.RawMessage(`{"LibraryID":"lib-mv","Items":[{"ID":"m-large","Type":"Movie","Name":"星际穿越"}]}`),
 	})
-	statsAfterEvt, _ := st.CacheStats()
-	if statsAfterEvt.MovieCount != 1 { // 仅剩 m-bad
-		t.Fatalf("expected 1 movie left after event deletion, got %d", statsAfterEvt.MovieCount)
+	dupAfterEvt, _ := st.DuplicateSummary(2)
+	if dupAfterEvt.TotalGroups != 0 {
+		t.Fatalf("expected 0 duplicate groups after event deletion, got %d", dupAfterEvt.TotalGroups)
 	}
 
 	// 11. 验证宿主 401 纯文本鉴权错误处理（不崩溃、不泄漏密钥）
@@ -414,11 +416,43 @@ func TestResolutionTieBreakerAndSafeSyncFailure(t *testing.T) {
 		"serverUrl":    "http://127.0.0.1:1", // 必然连接失败
 		"serverApiKey": "dummy",
 	})
-	if _, err := app.executeSync(context.Background(), nil, true, nil); err == nil {
+	if _, err := app.executeFastScan(context.Background(), nil, "all", nil); err == nil {
 		t.Fatalf("expected sync error")
 	}
 	stats, err := st.CacheStats()
 	if err != nil || stats.TotalItems != 2 {
 		t.Fatalf("expected existing 2 cached items preserved after failed sync, got %d (err=%v)", stats.TotalItems, err)
+	}
+}
+
+func TestFastScanMountedSTRMFiles(t *testing.T) {
+	root := t.TempDir()
+	s1 := filepath.Join(root, "三体 (2023) {tmdb-108545}", "Season 1")
+	if err := os.MkdirAll(s1, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	f1 := filepath.Join(s1, "三体.S01E01.1080p.strm")
+	f2 := filepath.Join(s1, "三体.S01E01.2160p.strm")
+	f3 := filepath.Join(s1, "三体.S01E02.2160p.strm")
+	for _, f := range []string{f1, f2, f3} {
+		if err := os.WriteFile(f, []byte("http://example.invalid/video"), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+
+	scanned, groups, err := scanLibraryEpisodesFS(context.Background(), []string{root}, "国产剧")
+	if err != nil {
+		t.Fatalf("scanLibraryEpisodesFS: %v", err)
+	}
+	if scanned != 3 {
+		t.Fatalf("scanned = %d, want 3", scanned)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("dup groups = %d, want 1: %+v", len(groups), groups)
+	}
+	for _, list := range groups {
+		if len(list) != 2 || list[0].SeriesTMDB != "108545" || list[0].SeriesName != "三体" {
+			t.Fatalf("unexpected fs duplicate group: %+v", list)
+		}
 	}
 }

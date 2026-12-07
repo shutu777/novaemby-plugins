@@ -18,7 +18,7 @@ import (
 const (
 	defaultServerURL    = "http://127.0.0.1:8096"
 	fallbackServerURL   = "http://127.0.0.1:8098"
-	defaultPageSize     = 1000
+	defaultPageSize     = 2000
 	enrichBatchSize     = 50
 	maxResponseBodySize = 32 << 20 // 32 MiB 防内存放大
 	httpConnectTimeout  = 10 * time.Second
@@ -421,6 +421,73 @@ func (c *novaClient) FetchItemSizes(ctx context.Context, itemIDs []string) (map[
 		}
 	}
 	return sizes, nil
+}
+
+// FindSeriesByTMDB 按 NovaEmby 0.17.73 文档 5.1 节使用 AnyProviderIdEquals 反查剧集。
+func (c *novaClient) FindSeriesByTMDB(ctx context.Context, tmdbID string) ([]hostMediaItem, error) {
+	q := url.Values{}
+	q.Set("AnyProviderIdEquals", "tmdb."+tmdbID)
+	q.Set("IncludeItemTypes", "Series")
+	q.Set("Recursive", "true")
+	q.Set("Fields", "Path")
+	q.Set("Limit", "10")
+	var resp hostItemsResponse
+	if err := c.getJSON(ctx, "/emby/Items?"+q.Encode(), &resp); err != nil {
+		return nil, err
+	}
+	return resp.Items, nil
+}
+
+// FindSeriesByName 按剧名反查剧集（无 {tmdb-xxx} 目录名时的兜底）。
+func (c *novaClient) FindSeriesByName(ctx context.Context, name string) ([]hostMediaItem, error) {
+	q := url.Values{}
+	q.Set("SearchTerm", name)
+	q.Set("IncludeItemTypes", "Series")
+	q.Set("Recursive", "true")
+	q.Set("Fields", "Path")
+	q.Set("Limit", "10")
+	var resp hostItemsResponse
+	if err := c.getJSON(ctx, "/emby/Items?"+q.Encode(), &resp); err != nil {
+		return nil, err
+	}
+	return resp.Items, nil
+}
+
+// SeriesEpisodesWithSize 获取指定剧集下的全部单集（含 Path 和 MediaSources 文件大小），用于文件系统直扫后的精准反查。
+func (c *novaClient) SeriesEpisodesWithSize(ctx context.Context, seriesID string) ([]hostMediaItem, error) {
+	if err := validateItemID(seriesID); err != nil {
+		return nil, err
+	}
+	var all []hostMediaItem
+	start := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q := url.Values{}
+		q.Set("ParentId", seriesID)
+		q.Set("Recursive", "true")
+		q.Set("IncludeItemTypes", "Episode")
+		q.Set("Fields", "Path,MediaSources")
+		q.Set("StartIndex", fmt.Sprintf("%d", start))
+		q.Set("Limit", "1000")
+		var resp hostItemsResponse
+		if err := c.getJSON(ctx, "/emby/Items?"+q.Encode(), &resp); err != nil {
+			return nil, err
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		all = append(all, resp.Items...)
+		start += len(resp.Items)
+		if resp.TotalRecordCount > 0 && start >= resp.TotalRecordCount {
+			break
+		}
+		if len(resp.Items) < 1000 {
+			break
+		}
+	}
+	return all, nil
 }
 
 // DeleteItem 删除宿主媒体条目。

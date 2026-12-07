@@ -93,18 +93,20 @@
     btn.classList.add("is-spinning");
     btnText.textContent = "巡检中…";
     const phaseMap = {
-      libraries: "正在读取媒体库列表…",
-      items: sync.currentLibrary ? `正在同步媒体库「${sync.currentLibrary}」…` : "正在分页拉取媒体条目…",
-      analyze: "正在分析刮削异常与重复媒体…",
+      libraries: "正在读取媒体库与挂载目录…",
+      scrape: sync.currentLibrary ? `极速直扫刮削异常 · ${sync.currentLibrary}` : "正在 4 并发直扫电影与剧集元数据…",
+      duplicate: sync.currentLibrary ? `极速直扫重复媒体 · ${sync.currentLibrary}` : "正在直扫重复电影与挂载 STRM 剧集…",
+      resolve: sync.currentLibrary ? `按需反查重复项体积 · ${sync.currentLibrary}` : "正在向宿主反查重复条目 ID 与大小…",
     };
-    $("syncBannerTitle").textContent = phaseMap[sync.phase] || "正在同步媒体库…";
+    $("syncBannerTitle").textContent = phaseMap[sync.phase] || "正在极速巡检媒体库…";
     const processed = C.num(sync.processedItems);
     const total = C.num(sync.totalEstimate);
+    const engTag = sync.engine === "fs+api" ? "挂载直扫 · " : "";
     $("syncBannerMeta").textContent = total > 0
-      ? `${C.formatCount(processed)} / ${C.formatCount(total)}`
-      : `已处理 ${C.formatCount(processed)} 条`;
+      ? `${engTag}${C.formatCount(processed)} / ${C.formatCount(total)}`
+      : `${engTag}已扫描 ${C.formatCount(processed)} 条`;
     let pct = 14;
-    if (sync.phase === "analyze") pct = 92;
+    if (sync.phase === "resolve") pct = 90;
     else if (total > 0) pct = Math.max(8, Math.min(86, Math.round((processed / total) * 86)));
     $("syncProgress").style.width = `${pct}%`;
   }
@@ -122,9 +124,10 @@
         if (!res.sync || !res.sync.running) {
           stopSyncPolling();
           if (res.sync && res.sync.phase === "error" && res.sync.lastError) {
-            showError("同步失败：" + res.sync.lastError);
+            showError("巡检失败：" + res.sync.lastError);
           } else {
-            C.toast("全量同步与巡检已完成");
+            const sec = res.sync && res.sync.durationMs ? `（耗时 ${(res.sync.durationMs / 1000).toFixed(1)}s）` : "";
+            C.toast(`极速巡检已完成${sec}`);
           }
           await loadBootstrap(true);
           await renderView();
@@ -142,13 +145,15 @@
     }
   }
 
-  async function triggerSync(analyze) {
+  async function triggerSync(mode) {
     showError("");
+    const scanMode = typeof mode === "string" ? mode : "all";
     try {
-      const res = await C.api("./api/sync", { method: "POST", body: { analyze } });
+      const res = await C.api("./api/sync", { method: "POST", body: { mode: scanMode } });
       renderSyncBanner(res.sync);
       startSyncPolling();
-      C.toast(analyze ? "已启动后台全量同步与巡检" : "已启动后台媒体库同步");
+      const label = { scrape: "刮削异常极速直扫", duplicate: "重复媒体极速直扫", all: "全量极速巡检" }[scanMode] || "极速巡检";
+      C.toast(`已启动${label}`);
     } catch (e) {
       showError(e.message);
     }
@@ -522,7 +527,7 @@
             <p class="card-sub">共 ${C.formatCount(sum.total)} 条异常 · 缺封面 ${C.formatCount(sum.missingPoster)} · 缺外部 ID ${C.formatCount(sum.missingProvider)} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
           </div>
           <div class="row-actions">
-            <button type="button" class="btn small" id="btnReanalyzeScrape">${C.icon("play", 14)}<span>重新分析</span></button>
+            <button type="button" class="btn btn-primary small" id="btnReanalyzeScrape">${C.icon("play", 14)}<span>立即直扫</span></button>
             ${C.num(sum.missingPoster) > 0 ? `<button type="button" class="btn btn-emerald small" id="btnBatchPoster">${C.icon("image", 14)}<span>批量补封面</span></button>` : ""}
             ${items.length > 0 ? `<button type="button" class="btn btn-danger-soft small" id="btnBatchDelScrape">${C.icon("trash", 14)}<span>批量删除</span></button>` : ""}
           </div>
@@ -587,16 +592,7 @@
     if ($("scPrev")) $("scPrev").addEventListener("click", () => { f.page--; renderScrapeView(); });
     if ($("scNext")) $("scNext").addEventListener("click", () => { f.page++; renderScrapeView(); });
 
-    $("btnReanalyzeScrape").addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try {
-        const res = await C.api("./api/analyze/scrape-anomaly", { method: "POST" });
-        C.toast(`分析完成：扫描 ${C.formatCount(res.result.totalScanned)} 条，发现 ${C.formatCount(res.result.anomalyCount)} 条异常`);
-        await loadBootstrap(true);
-        await renderScrapeView();
-      } catch (err) { showError(err.message); } finally { btn.disabled = false; }
-    });
+    $("btnReanalyzeScrape").addEventListener("click", () => triggerSync("scrape"));
 
     $("view").querySelectorAll("[data-find-poster]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -828,7 +824,7 @@
             <p class="card-sub">共 ${C.formatCount(sum.totalGroups)} 组重复 · 可清理 ${C.formatCount(sum.deletableCount)} 个冗余版本 · 预计可释放 ${C.esc(C.formatSize(sum.reclaimableBytes))} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
           </div>
           <div class="row-actions">
-            <button type="button" class="btn small" id="btnReanalyzeDup">${C.icon("play", 14)}<span>重新分析</span></button>
+            <button type="button" class="btn btn-primary small" id="btnReanalyzeDup">${C.icon("play", 14)}<span>立即直扫</span></button>
             ${C.num(sum.totalGroups) > 0 ? `<button type="button" class="btn btn-danger-soft small" id="btnPreviewCleanup">${C.icon("trash", 14)}<span>智能预览清理</span></button>` : ""}
           </div>
         </div>
@@ -894,16 +890,7 @@
     if ($("dpPrev")) $("dpPrev").addEventListener("click", () => { f.page--; renderDuplicateView(); });
     if ($("dpNext")) $("dpNext").addEventListener("click", () => { f.page++; renderDuplicateView(); });
 
-    $("btnReanalyzeDup").addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try {
-        const res = await C.api("./api/analyze/duplicate-media", { method: "POST" });
-        C.toast(`分析完成：扫描 ${C.formatCount(res.result.totalScanned)} 条，发现 ${C.formatCount(res.result.groupCount)} 组重复`);
-        await loadBootstrap(true);
-        await renderDuplicateView();
-      } catch (err) { showError(err.message); } finally { btn.disabled = false; }
-    });
+    $("btnReanalyzeDup").addEventListener("click", () => triggerSync("duplicate"));
     if ($("btnPreviewCleanup")) $("btnPreviewCleanup").addEventListener("click", openDuplicateCleanupModal);
   }
 
@@ -1073,9 +1060,10 @@
             <div><h2 class="card-title">本地缓存维护</h2><p class="card-sub">以下操作仅管理插件本地 SQLite 索引，不会删除真实媒体文件</p></div>
           </div>
           <div class="stack" style="gap:10px;">
-            <button type="button" class="btn btn-primary" id="btnSyncAll">${C.icon("play", 14)}<span>全量同步并重新分析</span></button>
-            <button type="button" class="btn" id="btnSyncOnly">${C.icon("sync", 14)}<span>仅重建本地媒体索引</span></button>
-            <button type="button" class="btn btn-danger-soft" id="btnClearCache">${C.icon("trash", 14)}<span>清空本地分析缓存</span></button>
+            <button type="button" class="btn btn-primary" id="btnSyncAll">${C.icon("play", 14)}<span>全量极速巡检（刮削 + 重复）</span></button>
+            <button type="button" class="btn" id="btnSyncScrape">${C.icon("alert", 14)}<span>仅极速直扫刮削异常</span></button>
+            <button type="button" class="btn" id="btnSyncDup">${C.icon("copy", 14)}<span>仅极速直扫重复媒体</span></button>
+            <button type="button" class="btn btn-danger-soft" id="btnClearCache">${C.icon("trash", 14)}<span>清空本地巡检结果</span></button>
           </div>
           <p class="card-sub" style="margin-top:16px;">如需修改密钥或计划任务周期，请通过 NovaEmby 顶栏「插件设置」或控制台「计划任务 → NovaForge」调整。</p>
         </section>
@@ -1094,8 +1082,9 @@
         renderSettingsView();
       }
     });
-    $("btnSyncAll").addEventListener("click", () => triggerSync(true));
-    $("btnSyncOnly").addEventListener("click", () => triggerSync(false));
+    $("btnSyncAll").addEventListener("click", () => triggerSync("all"));
+    $("btnSyncScrape").addEventListener("click", () => triggerSync("scrape"));
+    $("btnSyncDup").addEventListener("click", () => triggerSync("duplicate"));
     $("btnClearCache").addEventListener("click", () => {
       openModal({
         title: "清空本地分析缓存",
@@ -1148,7 +1137,7 @@
       await renderView();
       C.toast("已刷新");
     });
-    $("syncBtn").addEventListener("click", () => triggerSync(true));
+    $("syncBtn").addEventListener("click", () => triggerSync("all"));
     $("cancelSyncBtn").addEventListener("click", async () => {
       try {
         await C.api("./api/sync/cancel", { method: "POST" });
