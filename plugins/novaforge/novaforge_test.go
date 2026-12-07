@@ -204,11 +204,8 @@ func TestEndToEndSyncSecurityAndCleanup(t *testing.T) {
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/DeleteVersion"):
-			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/emby/Items/"), "/DeleteVersion")
-			mu.Lock()
-			deletedItems = append(deletedItems, id)
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
+			// NovaEmby 未实现 DeleteVersion 接口，绝不应被调用
+			w.WriteHeader(http.StatusNotImplemented)
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/emby/Items/"):
 			id := strings.TrimPrefix(r.URL.Path, "/emby/Items/")
 			mu.Lock()
@@ -269,10 +266,17 @@ func TestEndToEndSyncSecurityAndCleanup(t *testing.T) {
 		t.Fatalf("missing nosniff header")
 	}
 
-	// 4. 验证页面 CSP 与安全头
+	// 4. 验证页面 CSP、安全头、静态资源版本号防缓存及子视图 URI 路由 base href
 	pageResp := routes["GET /novaforge"](nil, &sdk.Request{Context: context.Background(), Path: "/novaforge", User: adminUser})
 	if pageResp.Status != http.StatusOK || !strings.Contains(pageResp.Header.Get("Content-Security-Policy"), "default-src 'self'") {
 		t.Fatalf("missing or invalid CSP header: %q", pageResp.Header.Get("Content-Security-Policy"))
+	}
+	if !strings.Contains(string(pageResp.Body), `./styles.css?v=1.0.0`) {
+		t.Fatalf("expected versioned styles.css link for cache busting")
+	}
+	subPageResp := routes["GET /novaforge/duplicates"](nil, &sdk.Request{Context: context.Background(), OriginalPath: "/novaforge/duplicates", Path: "/novaforge/duplicates", User: adminUser})
+	if subPageResp.Status != http.StatusOK || !strings.Contains(string(subPageResp.Body), `<base href="/novaforge/">`) {
+		t.Fatalf("expected sub-view page to strip view suffix in base href, status=%d", subPageResp.Status)
 	}
 
 	// 5. 安全测试：越权删除不在异常白名单中的正常条目必须被拒绝

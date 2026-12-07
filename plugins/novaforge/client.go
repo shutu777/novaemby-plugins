@@ -491,7 +491,7 @@ func (c *novaClient) SeriesEpisodesWithSize(ctx context.Context, seriesID string
 }
 
 // DeleteItem 删除宿主媒体条目（NovaEmby 自动按媒体库设置执行深度删除 deep=true）。
-// 优先使用 RESTful DELETE /emby/Items/{id}，若宿主返回 404/405 再回退 POST /emby/Items/Delete?Ids={id}。
+// 优先使用 RESTful DELETE /emby/Items/{id}，若宿主返回 404/405/501 再回退 POST /emby/Items/Delete?Ids={id}。
 // 遇到 503（宿主深度删除锁忙）或 429（限流）时自动指数退避重试。
 // 所有凭据均只放 X-Emby-Token 请求头，不放 URL。
 func (c *novaClient) DeleteItem(ctx context.Context, itemID string) error {
@@ -503,7 +503,7 @@ func (c *novaClient) DeleteItem(ctx context.Context, itemID string) error {
 		if err == nil {
 			return status, nil
 		}
-		if status == http.StatusMethodNotAllowed || status == http.StatusNotFound {
+		if status == http.StatusMethodNotAllowed || status == http.StatusNotFound || status == http.StatusNotImplemented {
 			q := url.Values{}
 			q.Set("Ids", itemID)
 			_, status2, _, err2 := c.do(ctx, http.MethodPost, "/emby/Items/Delete?"+q.Encode())
@@ -513,31 +513,10 @@ func (c *novaClient) DeleteItem(ctx context.Context, itemID string) error {
 	})
 }
 
-// DeleteVersion 删除重复媒体的指定版本（优先尝试 DeleteVersion，不支持时回退 DeleteItem，带 503 退避重试）。
+// DeleteVersion 删除重复媒体的指定版本。
+// NovaEmby 未实现 POST /emby/Items/{id}/DeleteVersion，统一复用与刮削异常删除一致的 DeleteItem 深度删除接口。
 func (c *novaClient) DeleteVersion(ctx context.Context, itemID string) error {
-	if err := validateItemID(itemID); err != nil {
-		return err
-	}
-	return c.doDeleteWithRetry(ctx, func() (int, error) {
-		_, status, _, err := c.do(ctx, http.MethodPost, "/emby/Items/"+url.PathEscape(itemID)+"/DeleteVersion")
-		if err == nil {
-			return status, nil
-		}
-		if status == http.StatusMethodNotAllowed || status == http.StatusNotFound || status == http.StatusBadRequest {
-			_, status2, _, err2 := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(itemID))
-			if err2 == nil {
-				return status2, nil
-			}
-			if status2 == http.StatusMethodNotAllowed || status2 == http.StatusNotFound {
-				q := url.Values{}
-				q.Set("Ids", itemID)
-				_, status3, _, err3 := c.do(ctx, http.MethodPost, "/emby/Items/Delete?"+q.Encode())
-				return status3, err3
-			}
-			return status2, err2
-		}
-		return status, err
-	})
+	return c.DeleteItem(ctx, itemID)
 }
 
 var deleteRetryBackoffs = []time.Duration{

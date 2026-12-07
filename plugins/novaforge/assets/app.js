@@ -10,6 +10,7 @@
     pollTimer: null,
     scrape: {
       layout: "grid", // grid | table
+      layoutFromURL: false,
       issue: "all",
       type: "",
       library: "",
@@ -20,6 +21,7 @@
     },
     dup: {
       mode: "single",
+      modeFromURL: false,
       type: "",
       library: "",
       q: "",
@@ -164,14 +166,18 @@
     if (state.boot && !force) return state.boot;
     const boot = await C.api("./api/bootstrap");
     state.boot = boot;
-    const savedMode = localStorage.getItem("novaforge.dupMode");
-    if (savedMode === "single" || savedMode === "dual") {
-      state.dup.mode = savedMode;
-    } else if (boot.config && boot.config.defaultVersionMode) {
-      state.dup.mode = boot.config.defaultVersionMode;
+    if (!state.dup.modeFromURL) {
+      const savedMode = localStorage.getItem("novaforge.dupMode");
+      if (savedMode === "single" || savedMode === "dual") {
+        state.dup.mode = savedMode;
+      } else if (boot.config && boot.config.defaultVersionMode) {
+        state.dup.mode = boot.config.defaultVersionMode;
+      }
     }
-    const savedLayout = localStorage.getItem("novaforge.scrapeLayout");
-    if (savedLayout === "grid" || savedLayout === "table") state.scrape.layout = savedLayout;
+    if (!state.scrape.layoutFromURL) {
+      const savedLayout = localStorage.getItem("novaforge.scrapeLayout");
+      if (savedLayout === "grid" || savedLayout === "table") state.scrape.layout = savedLayout;
+    }
 
     renderChrome(boot);
     renderSyncBanner(boot.sync);
@@ -199,11 +205,127 @@
     bd.hidden = dc === 0;
   }
 
-  function setView(view) {
-    state.view = view;
+  const VALID_VIEWS = new Set(["overview", "scrape", "duplicates", "settings"]);
+
+  function getBasePath() {
+    try {
+      const p = new URL(document.baseURI).pathname;
+      return p.endsWith("/") ? p : p + "/";
+    } catch {
+      return "/novaforge/";
+    }
+  }
+
+  function parseRouteFromLocation(useSessionFallback) {
+    const base = getBasePath();
+    let view = "";
+    let params = new URLSearchParams(window.location.search);
+
+    const pathname = window.location.pathname || "";
+    if (pathname.startsWith(base)) {
+      const rel = pathname.slice(base.length).replace(/^\/+|\/+$/g, "");
+      if (VALID_VIEWS.has(rel)) view = rel;
+    }
+
+    if (!view && window.location.hash) {
+      const rawHash = window.location.hash.replace(/^#\/?/, "");
+      const qIdx = rawHash.indexOf("?");
+      const hashView = (qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash).replace(/\/+$/g, "");
+      if (VALID_VIEWS.has(hashView)) {
+        view = hashView;
+        if (qIdx >= 0) params = new URLSearchParams(rawHash.slice(qIdx + 1));
+      }
+    }
+
+    if (!view && useSessionFallback) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem("novaforge.lastRoute") || "null");
+        if (saved && VALID_VIEWS.has(saved.view)) {
+          view = saved.view;
+          if (saved.search && !params.toString()) params = new URLSearchParams(saved.search);
+        }
+      } catch {}
+    }
+
+    return { view: VALID_VIEWS.has(view) ? view : "overview", params };
+  }
+
+  function applyRouteParams(view, params) {
+    if (!params) return;
+    if (view === "scrape") {
+      const issue = params.get("issue");
+      state.scrape.issue = (issue === "poster" || issue === "provider") ? issue : "all";
+      state.scrape.type = params.get("type") || "";
+      state.scrape.library = params.get("library") || "";
+      state.scrape.q = params.get("q") || "";
+      const p = parseInt(params.get("page") || "1", 10);
+      state.scrape.page = Number.isFinite(p) && p >= 1 ? p : 1;
+      const layout = params.get("layout");
+      if (layout === "grid" || layout === "table") {
+        state.scrape.layout = layout;
+        state.scrape.layoutFromURL = true;
+      }
+    } else if (view === "duplicates") {
+      const mode = params.get("mode");
+      if (mode === "single" || mode === "dual") {
+        state.dup.mode = mode;
+        state.dup.modeFromURL = true;
+      }
+      state.dup.type = params.get("type") || "";
+      state.dup.library = params.get("library") || "";
+      state.dup.q = params.get("q") || "";
+      const p = parseInt(params.get("page") || "1", 10);
+      state.dup.page = Number.isFinite(p) && p >= 1 ? p : 1;
+    }
+  }
+
+  function buildRouteQuery(view) {
+    const qs = new URLSearchParams();
+    if (view === "scrape") {
+      const f = state.scrape;
+      if (f.issue && f.issue !== "all") qs.set("issue", f.issue);
+      if (f.type) qs.set("type", f.type);
+      if (f.library) qs.set("library", f.library);
+      if (f.q) qs.set("q", f.q);
+      if (f.page > 1) qs.set("page", String(f.page));
+    } else if (view === "duplicates") {
+      const f = state.dup;
+      if (f.mode === "dual" || f.mode === "single") qs.set("mode", f.mode);
+      if (f.type) qs.set("type", f.type);
+      if (f.library) qs.set("library", f.library);
+      if (f.q) qs.set("q", f.q);
+      if (f.page > 1) qs.set("page", String(f.page));
+    }
+    return qs;
+  }
+
+  function syncURL(historyMode) {
+    const view = VALID_VIEWS.has(state.view) ? state.view : "overview";
+    const base = getBasePath();
+    const qs = buildRouteQuery(view);
+    const search = qs.toString();
+    const targetPath = view === "overview" ? base : base + view;
+    const targetURL = targetPath + (search ? "?" + search : "");
+    try {
+      sessionStorage.setItem("novaforge.lastRoute", JSON.stringify({ view, search }));
+    } catch {}
+    if (historyMode === "none") return;
+    const currentURL = window.location.pathname + window.location.search;
+    if (currentURL === targetURL && !window.location.hash) return;
+    try {
+      if (historyMode === "push") history.pushState({ view }, "", targetURL);
+      else history.replaceState({ view }, "", targetURL);
+    } catch {}
+  }
+
+  function setView(view, opts) {
+    const next = VALID_VIEWS.has(view) ? view : "overview";
+    const historyMode = (opts && opts.history) || "push";
+    state.view = next;
     document.querySelectorAll("#nav .nav-tab").forEach((b) => {
-      b.classList.toggle("is-active", b.dataset.view === view);
+      b.classList.toggle("is-active", b.dataset.view === next);
     });
+    syncURL(historyMode);
     renderView();
   }
 
@@ -436,6 +558,7 @@
     const data = await C.api(`./api/scrape-anomalies?${qs.toString()}`);
     f.data = data;
     f.page = data.page || 1;
+    syncURL("replace");
     const libs = (state.boot && state.boot.cache && state.boot.cache.libraries) || [];
     const sum = data.summary || {};
     const items = data.items || [];
@@ -763,6 +886,7 @@
     const data = await C.api(`./api/duplicate-media?${qs.toString()}`);
     f.data = data;
     f.page = data.page || 1;
+    syncURL("replace");
     const libs = (state.boot && state.boot.cache && state.boot.cache.libraries) || [];
     const sum = data.summary || {};
     const groups = data.groups || [];
@@ -1293,7 +1417,17 @@
     $("modalBackdrop").addEventListener("click", (e) => { if (e.target === $("modalBackdrop")) closeModal(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("modalBackdrop").hidden) closeModal(); });
 
-    setView("overview");
+    const syncFromLocation = () => {
+      const route = parseRouteFromLocation(false);
+      applyRouteParams(route.view, route.params);
+      setView(route.view, { history: "none" });
+    };
+    window.addEventListener("popstate", syncFromLocation);
+    window.addEventListener("hashchange", syncFromLocation);
+
+    const initial = parseRouteFromLocation(true);
+    applyRouteParams(initial.view, initial.params);
+    setView(initial.view, { history: "replace" });
   }
 
   if (document.readyState === "loading") {

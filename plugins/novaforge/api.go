@@ -28,6 +28,18 @@ func fail(status int, message string) *sdk.Response {
 	return sdk.JSON(status, map[string]any{"error": message})
 }
 
+var uiViewPaths = []string{"/overview", "/scrape", "/duplicates", "/settings"}
+
+func (a *application) assetVersion() string {
+	a.mu.RLock()
+	v := strings.TrimSpace(a.version)
+	a.mu.RUnlock()
+	if v == "" {
+		return "1"
+	}
+	return v
+}
+
 func (a *application) page(r *sdk.Request) *sdk.Response {
 	body, err := assetsFS.ReadFile("assets/index.html")
 	if err != nil {
@@ -40,8 +52,22 @@ func (a *application) page(r *sdk.Request) *sdk.Response {
 	if path == "" {
 		path = "/novaforge"
 	}
-	base := strings.TrimSuffix(path, "/") + "/"
+	trimmed := strings.TrimSuffix(path, "/")
+	for _, sub := range uiViewPaths {
+		if strings.HasSuffix(trimmed, sub) {
+			trimmed = strings.TrimSuffix(trimmed, sub)
+			break
+		}
+	}
+	if trimmed == "" {
+		trimmed = "/novaforge"
+	}
+	base := trimmed + "/"
 	body = bytes.Replace(body, []byte("<head>"), []byte(`<head><base href="`+html.EscapeString(base)+`">`), 1)
+	ver := html.EscapeString(a.assetVersion())
+	body = bytes.ReplaceAll(body, []byte(`href="./styles.css"`), []byte(`href="./styles.css?v=`+ver+`"`))
+	body = bytes.ReplaceAll(body, []byte(`src="./core.js"`), []byte(`src="./core.js?v=`+ver+`"`))
+	body = bytes.ReplaceAll(body, []byte(`src="./app.js"`), []byte(`src="./app.js?v=`+ver+`"`))
 	resp := sdk.Bytes(http.StatusOK, "text/html; charset=utf-8", body)
 	resp.Header.Set("Content-Security-Policy", cspHeader)
 	resp.Header.Set("X-Content-Type-Options", "nosniff")
@@ -50,13 +76,17 @@ func (a *application) page(r *sdk.Request) *sdk.Response {
 }
 
 func (a *application) static(name, mime string) sdk.HandlerFunc {
-	return func(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
+	return func(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 		body, err := assetsFS.ReadFile("assets/" + name)
 		if err != nil {
 			return fail(http.StatusNotFound, "资源不存在")
 		}
 		resp := sdk.Bytes(http.StatusOK, mime, body)
-		resp.Header.Set("Cache-Control", "public, max-age=300")
+		if r != nil && r.Query.Get("v") != "" {
+			resp.Header.Set("Cache-Control", "public, max-age=86400")
+		} else {
+			resp.Header.Set("Cache-Control", "no-cache")
+		}
 		return resp
 	}
 }
@@ -74,6 +104,10 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 	raw := map[string]sdk.HandlerFunc{
 		"GET /novaforge":            func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/":           func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/overview":   func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/scrape":     func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/duplicates": func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/settings":   func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/app.js":     a.static("app.js", "text/javascript; charset=utf-8"),
 		"GET /novaforge/core.js":    a.static("core.js", "text/javascript; charset=utf-8"),
 		"GET /novaforge/styles.css": a.static("styles.css", "text/css; charset=utf-8"),
@@ -662,9 +696,10 @@ func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 	}
 
 	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
+	// 统一复用与刮削异常删除一致的 client.DeleteItem（DELETE /emby/Items/{id}）
 	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
 	defer cancel()
-	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteVersion)
+	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteItem)
 	var freed int64
 	for _, id := range succeeded {
 		freed += sizeMap[id]

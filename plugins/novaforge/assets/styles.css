@@ -206,8 +206,9 @@ code { font-family: var(--mono); font-size: 12px; background: var(--surface-2); 
 }
 .btn-sync:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
 .btn-sync:disabled { opacity: 0.6; cursor: not-allowed; }
-.btn-sync.is-spinning .sync-ico svg { animation: spin 2.2s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
+.sync-ico { display: inline-flex; align-items: center; justify-content: center; }
+.btn-sync.is-spinning .sync-ico svg { transform-origin: center; animation: nf-spin 2.4s linear infinite; }
+@keyframes nf-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
 .icon-btn {
   display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 10px;
