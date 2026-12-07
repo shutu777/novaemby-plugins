@@ -121,9 +121,8 @@ code { font-family: var(--mono); font-size: 12px; background: var(--surface-2); 
 .shell { min-height: 100dvh; display: flex; flex-direction: column; }
 
 .cmdbar {
-  position: sticky;
-  top: 0;
-  z-index: 60;
+  position: relative;
+  z-index: 10;
   padding: 12px 24px 0;
 }
 .cmdbar-inner {
