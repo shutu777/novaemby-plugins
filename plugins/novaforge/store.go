@@ -647,6 +647,13 @@ func (s *store) ListScrapeAnomalies(f anomalyFilter) ([]ScrapeAnomaly, int64, er
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM scrape_anomalies"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
+	if total == 0 {
+		return []ScrapeAnomaly{}, 0, nil
+	}
+	pages := int((total + int64(f.Size) - 1) / int64(f.Size))
+	if f.Page > pages {
+		f.Page = pages
+	}
 
 	offset := (f.Page - 1) * f.Size
 	qArgs := append(append([]any{}, args...), f.Size, offset)
@@ -837,6 +844,10 @@ func (s *store) ListDuplicateGroups(f duplicateFilter) ([]DuplicateGroup, int64,
 	}
 	if totalGroups == 0 {
 		return []DuplicateGroup{}, 0, nil
+	}
+	pages := int((totalGroups + int64(f.Size) - 1) / int64(f.Size))
+	if f.Page > pages {
+		f.Page = pages
 	}
 
 	offset := (f.Page - 1) * f.Size

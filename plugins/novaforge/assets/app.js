@@ -374,7 +374,10 @@
       } else if (healthScore >= 85) {
         healthLabel = "整体良好";
         healthHeadline = `发现 ${C.formatCount(anomalyTotal)} 处刮削异常与 ${C.formatCount(dup.totalGroups)} 组重复`;
-        healthDesc = `建议优先补全 ${C.formatCount(sc.missingPoster)} 个缺失封面，并预览清理约 ${C.formatSize(dup.reclaimableBytes)} 冗余空间。`;
+        const reclaimDesc = C.num(dup.reclaimableBytes) > 0
+          ? `并预览清理约 ${C.formatSize(dup.reclaimableBytes)} 冗余空间`
+          : `并预览清理 ${C.formatCount(dupDeletable)} 个冗余版本`;
+        healthDesc = `建议优先补全 ${C.formatCount(sc.missingPoster)} 个缺失封面，${reclaimDesc}。`;
       } else {
         healthLabel = "建议治理";
         healthHeadline = `媒体库有 ${C.formatCount(anomalyTotal + dupDeletable)} 项待处理问题`;
@@ -859,7 +862,9 @@
         try {
           const out = await C.api("./api/scrape-anomalies/delete", { method: "POST", body: { items: Array.from(selected), confirm: true } });
           closeModal();
-          C.toast(`删除完成：成功 ${out.deletedCount} 个${out.failedCount ? `，失败 ${out.failedCount} 个` : ""}`);
+          const deleted = C.num(out && out.deletedCount);
+          const failed = C.num(out && out.failedCount);
+          C.toast(`删除完成：成功 ${deleted} 个${failed ? `，失败 ${failed} 个` : ""}`);
           await loadBootstrap(true);
           await renderScrapeView();
         } catch (err) {
@@ -947,7 +952,7 @@
         <div class="card-head">
           <div>
             <h2 class="card-title">重复媒体版本治理</h2>
-            <p class="card-sub">共 ${C.formatCount(sum.totalGroups)} 组重复 · 可清理 ${C.formatCount(sum.deletableCount)} 个冗余版本 · 预计可释放 ${C.esc(C.formatSize(sum.reclaimableBytes))} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
+            <p class="card-sub">共 ${C.formatCount(sum.totalGroups)} 组重复 · 可清理 ${C.formatCount(sum.deletableCount)} 个冗余版本${C.num(sum.reclaimableBytes) > 0 ? ` · 预计可释放 ${C.esc(C.formatSize(sum.reclaimableBytes))}` : ""} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-primary small" id="btnReanalyzeDup">${C.icon("play", 14)}<span>立即直扫</span></button>
@@ -1066,7 +1071,7 @@
         <div class="modal-toolbar">
           <div class="row-actions">
             ${deleteAll
-              ? `<span class="chip tone-rose">跨页全选：将清理全部 ${C.formatCount(totalDel)} 个冗余版本（约 ${C.esc(totalFreed)}）</span>
+              ? `<span class="chip tone-rose">跨页全选：将清理全部 ${C.formatCount(totalDel)} 个冗余版本${C.num(previewData.totalFreedSize) > 0 ? `（约 ${C.esc(totalFreed)}）` : ""}</span>
                  <button type="button" class="btn small" id="pvCancelAll">切回手动勾选</button>`
               : `<button type="button" class="btn btn-danger-soft small" id="pvSelectAllGlobal">跨页选择全部冗余 (${C.formatCount(totalDel)})</button>
                  <span class="chip">已勾选 ${selected.size} 项</span>`
@@ -1127,7 +1132,12 @@
           const payload = deleteAll ? { deleteAll: true, minCount, confirm: true } : { items: Array.from(selected), minCount, confirm: true };
           const out = await C.api("./api/duplicate-media/cleanup", { method: "POST", body: payload });
           closeModal();
-          C.toast(`清理完成：删除 ${out.deletedCount} 个版本，释放 ${C.formatSize(out.freedSize)}${out.failedCount ? `（失败 ${out.failedCount}）` : ""}`);
+          const deleted = C.num(out && out.deletedCount);
+          const failed = C.num(out && out.failedCount);
+          const freed = C.num(out && out.freedSize);
+          const freedPart = freed > 0 ? `，释放 ${C.formatSize(freed)}` : "";
+          const failPart = failed > 0 ? `，失败 ${failed} 个` : "";
+          C.toast(`清理完成：成功删除 ${deleted} 个版本${freedPart}${failPart}`);
           await loadBootstrap(true);
           await renderDuplicateView();
         } catch (err) {
