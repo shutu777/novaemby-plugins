@@ -215,6 +215,9 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		movieCacheMu  sync.Mutex
 	)
 
+	scrapeExcludedLibs := a.scrapeExcludedLibrariesSet()
+	excludedLibs := a.excludedLibrariesSet()
+
 	// 2. 刮削异常极速直扫（仅拉 Movie,Series，跳过 43 万 Episode；若 mode=="all" 则同时缓存 Movie 供重复检测复用，避免重复拉取！）
 	if mode == "all" || mode == "scrape" {
 		a.syncMgr.mu.Lock()
@@ -230,6 +233,9 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		scanFolderScrape := func(vf VirtualFolder) error {
 			libID := vf.EffectiveID()
 			libName := strings.TrimSpace(vf.Name)
+			if scrapeExcludedLibs[libName] {
+				return nil
+			}
 			return client.StreamItems(ctx, libID, "Movie,Series", func(raw []hostMediaItem, _ int) error {
 				localAnom := make([]ScrapeAnomaly, 0)
 				localMovies := make([]MediaItem, 0)
@@ -316,43 +322,67 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		a.syncMgr.mu.Unlock()
 
 		// 3a. 若单独运行重复扫描，先并发拉取 Movie（跳过已排除的媒体库）
-		excludedLibs := a.excludedLibrariesSet()
-		if mode == "duplicate" {
-			err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, func(vf VirtualFolder) error {
-				if strings.EqualFold(vf.CollectionType, "tvshows") {
-					return nil
-				}
-				libID := vf.EffectiveID()
-				libName := strings.TrimSpace(vf.Name)
-				if excludedLibs[libName] {
-					return nil
-				}
-				return client.StreamItems(ctx, libID, "Movie", func(raw []hostMediaItem, _ int) error {
-					local := make([]MediaItem, 0, len(raw))
-					for _, it := range raw {
-						if it.ID != "" {
-							local = append(local, it.toMediaItem(libID, libName, nowStamp))
-						}
+		fetchMovieFolder := func(vf VirtualFolder) error {
+			if strings.EqualFold(vf.CollectionType, "tvshows") {
+				return nil
+			}
+			libID := vf.EffectiveID()
+			libName := strings.TrimSpace(vf.Name)
+			if excludedLibs[libName] {
+				return nil
+			}
+			return client.StreamItems(ctx, libID, "Movie", func(raw []hostMediaItem, _ int) error {
+				local := make([]MediaItem, 0, len(raw))
+				for _, it := range raw {
+					if it.ID != "" {
+						local = append(local, it.toMediaItem(libID, libName, nowStamp))
 					}
-					updateProcessed(int64(len(local)), libName)
-					movieCacheMu.Lock()
-					movieCache = append(movieCache, local...)
-					movieCacheMu.Unlock()
-					return nil
-				})
+				}
+				updateProcessed(int64(len(local)), libName)
+				movieCacheMu.Lock()
+				movieCache = append(movieCache, local...)
+				movieCacheMu.Unlock()
+				if libName != "" && len(local) > 0 {
+					libCountMu.Lock()
+					if lc := libCountMap[libName]; lc != nil {
+						lc.Movies += int64(len(local))
+						lc.Total += int64(len(local))
+					}
+					libCountMu.Unlock()
+				}
+				return nil
 			})
-			if err != nil {
+		}
+		if mode == "duplicate" {
+			if err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, fetchMovieFolder); err != nil {
 				return finishErr(fmt.Errorf("直扫电影失败: %w", err))
 			}
-		} else if len(excludedLibs) > 0 && len(movieCache) > 0 {
-			// mode=="all" 复用 scrape 阶段缓存的电影时，过滤掉已排除的媒体库
-			filtered := movieCache[:0]
-			for _, m := range movieCache {
-				if !excludedLibs[strings.TrimSpace(m.LibraryName)] {
-					filtered = append(filtered, m)
+		} else {
+			// mode=="all" 复用 scrape 阶段缓存的电影时，过滤掉查重已排除的媒体库
+			if len(excludedLibs) > 0 && len(movieCache) > 0 {
+				filtered := movieCache[:0]
+				for _, m := range movieCache {
+					if !excludedLibs[strings.TrimSpace(m.LibraryName)] {
+						filtered = append(filtered, m)
+					}
+				}
+				movieCache = filtered
+			}
+			// 若有媒体库仅被「刮削异常」排除而未被「重复媒体」排除，补扫其电影用于查重
+			if len(scrapeExcludedLibs) > 0 {
+				var missingMovieFolders []VirtualFolder
+				for _, vf := range validFolders {
+					libName := strings.TrimSpace(vf.Name)
+					if scrapeExcludedLibs[libName] && !excludedLibs[libName] && !strings.EqualFold(vf.CollectionType, "tvshows") {
+						missingMovieFolders = append(missingMovieFolders, vf)
+					}
+				}
+				if len(missingMovieFolders) > 0 {
+					if err := runFoldersConcurrent(ctx, missingMovieFolders, scanConcurrency, fetchMovieFolder); err != nil {
+						return finishErr(fmt.Errorf("补扫电影失败: %w", err))
+					}
 				}
 			}
-			movieCache = filtered
 		}
 
 		var allDups []DuplicateMedia
@@ -526,21 +556,22 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		reportProgress(95)
 	}
 
-	// 4. 更新轻量快照（局部扫描时保留另一维度的分库计数，避免清零）
+	// 4. 更新轻量快照（局部扫描或排除媒体库时保留未扫描维度的分库计数，避免清零）
 	if prev, err := a.store.CacheStats(); err == nil && len(prev.Libraries) > 0 {
 		prevMap := map[string]LibraryCount{}
 		for _, pl := range prev.Libraries {
 			prevMap[pl.Name] = pl
 		}
 		for i := range libCounts {
-			old, ok := prevMap[libCounts[i].Name]
+			name := libCounts[i].Name
+			old, ok := prevMap[name]
 			if !ok {
 				continue
 			}
-			if mode == "scrape" && libCounts[i].Episodes == 0 {
+			if (mode == "scrape" || excludedLibs[name]) && libCounts[i].Episodes == 0 {
 				libCounts[i].Episodes = old.Episodes
 			}
-			if mode == "duplicate" {
+			if mode == "duplicate" || scrapeExcludedLibs[name] {
 				if libCounts[i].Movies == 0 {
 					libCounts[i].Movies = old.Movies
 				}

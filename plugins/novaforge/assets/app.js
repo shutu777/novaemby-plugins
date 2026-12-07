@@ -646,12 +646,17 @@
       <button type="button" class="btn small" id="scNext" ${data.page >= data.pages ? "disabled" : ""}>下一页</button>
     </div>` : "";
 
+    const scrapeExLibs = (state.boot && state.boot.config && state.boot.config.scrapeExcludedLibraries) || [];
+    const scrapeExHint = scrapeExLibs.length
+      ? ` · <span title="${C.esc(scrapeExLibs.join("、"))}">已排除 ${scrapeExLibs.length} 个媒体库</span>`
+      : "";
+
     $("view").innerHTML = `<div class="stack">
       <section class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">刮削异常审计</h2>
-            <p class="card-sub">共 ${C.formatCount(sum.total)} 条异常 · 缺封面 ${C.formatCount(sum.missingPoster)} · 缺外部 ID ${C.formatCount(sum.missingProvider)} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
+            <p class="card-sub">共 ${C.formatCount(sum.total)} 条异常 · 缺封面 ${C.formatCount(sum.missingPoster)} · 缺外部 ID ${C.formatCount(sum.missingProvider)} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}${scrapeExHint}</p>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-primary small" id="btnReanalyzeScrape">${C.icon("play", 14)}<span>立即直扫</span></button>
@@ -947,12 +952,17 @@
       <button type="button" class="btn small" id="dpNext" ${data.page >= data.pages ? "disabled" : ""}>下一页</button>
     </div>` : "";
 
+    const dupExLibs = (state.boot && state.boot.config && state.boot.config.excludedLibraries) || [];
+    const dupExHint = dupExLibs.length
+      ? ` · <span title="${C.esc(dupExLibs.join("、"))}">已排除 ${dupExLibs.length} 个媒体库</span>`
+      : "";
+
     $("view").innerHTML = `<div class="stack">
       <section class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">重复媒体版本治理</h2>
-            <p class="card-sub">共 ${C.formatCount(sum.totalGroups)} 组重复 · 可清理 ${C.formatCount(sum.deletableCount)} 个冗余版本${C.num(sum.reclaimableBytes) > 0 ? ` · 预计可释放 ${C.esc(C.formatSize(sum.reclaimableBytes))}` : ""} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}</p>
+            <p class="card-sub">共 ${C.formatCount(sum.totalGroups)} 组重复 · 可清理 ${C.formatCount(sum.deletableCount)} 个冗余版本${C.num(sum.reclaimableBytes) > 0 ? ` · 预计可释放 ${C.esc(C.formatSize(sum.reclaimableBytes))}` : ""} · 最近分析 ${C.esc(data.lastAnalyzed || "—")}${dupExHint}</p>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-primary small" id="btnReanalyzeDup">${C.icon("play", 14)}<span>立即直扫</span></button>
@@ -1167,6 +1177,7 @@
     }
     const allLibs = state.libraries || [];
     const excludedSet = new Set(cfg.excludedLibraries || []);
+    const scrapeExcludedSet = new Set(cfg.scrapeExcludedLibraries || []);
 
     const connBanner = tc ? (tc.ok
       ? `<div class="callout tone-emerald" style="margin-top:16px;">
@@ -1185,16 +1196,28 @@
           </div>
         </div>`) : "";
 
-    const libPillsHTML = allLibs.length
-      ? allLibs.map((l) => {
-          const ex = excludedSet.has(l.name);
-          return `<button type="button" class="lib-pill ${ex ? "is-excluded" : ""}" data-ex-lib="${C.esc(l.name)}">
-            <span>${ex ? "✕" : "+"}</span>
-            <span>${C.esc(l.name)}</span>
-            ${l.isVirtual ? `<span class="lib-pill-tag">虚拟库</span>` : ""}
-          </button>`;
-        }).join("")
-      : `<p class="card-sub">暂未获取到媒体库列表（请先配置 API 密钥或点击「测试回环连接」刷新）。</p>`;
+    const renderLibPills = (targetSet, attrName) => {
+      const known = new Set(allLibs.map((l) => l.name));
+      const merged = allLibs.map((l) => ({ ...l, isMissing: false }));
+      targetSet.forEach((name) => {
+        if (!known.has(name)) merged.push({ name, isVirtual: false, isMissing: true });
+      });
+      if (!merged.length) {
+        return `<p class="card-sub">暂未获取到媒体库列表（请先配置 API 密钥或点击「测试回环连接」刷新）。</p>`;
+      }
+      return merged.map((l) => {
+        const ex = targetSet.has(l.name);
+        return `<button type="button" class="lib-pill ${ex ? "is-excluded" : ""}" ${attrName}="${C.esc(l.name)}">
+          <span>${ex ? "✕" : "+"}</span>
+          <span>${C.esc(l.name)}</span>
+          ${l.isVirtual ? `<span class="lib-pill-tag">虚拟库</span>` : ""}
+          ${l.isMissing ? `<span class="lib-pill-tag">已不存在</span>` : ""}
+        </button>`;
+      }).join("");
+    };
+
+    const libPillsHTML = renderLibPills(excludedSet, "data-ex-lib");
+    const scrapeLibPillsHTML = renderLibPills(scrapeExcludedSet, "data-scrape-ex-lib");
 
     $("view").innerHTML = `<div class="stack">
       <section class="card">
@@ -1254,6 +1277,20 @@
         <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <div>
+              <div style="font-weight:620;font-size:13.5px;">刮削异常排除媒体库 <span class="chip ${scrapeExcludedSet.size ? "tone-rose" : ""}" id="scrapeExCountChip">已排除 ${scrapeExcludedSet.size} 个</span></div>
+              <div class="card-sub">点击下方媒体库即可切换排除状态；被排除的媒体库不参与刮削异常（缺失封面 / 外部 ID）检测</div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn small" id="btnScrapeExVirtual">一键排除虚拟库</button>
+              <button type="button" class="btn btn-ghost small" id="btnScrapeExClear">清空排除</button>
+            </div>
+          </div>
+          <div class="lib-picker" id="scrapeLibPicker">${scrapeLibPillsHTML}</div>
+        </div>
+
+        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
               <div style="font-weight:620;font-size:13.5px;">查重排除媒体库 <span class="chip ${excludedSet.size ? "tone-rose" : ""}" id="exCountChip">已排除 ${excludedSet.size} 个</span></div>
               <div class="card-sub">点击下方媒体库即可切换排除状态；被排除的虚拟库或独立实体库不参与重复媒体检测与跨库查重</div>
             </div>
@@ -1293,34 +1330,38 @@
       </div>
     </div>`;
 
-    const refreshExUI = () => {
-      $("exCountChip").textContent = `已排除 ${excludedSet.size} 个`;
-      $("exCountChip").className = `chip ${excludedSet.size ? "tone-rose" : ""}`;
-      $("libPicker").querySelectorAll("[data-ex-lib]").forEach((btn) => {
-        const ex = excludedSet.has(btn.dataset.exLib);
-        btn.classList.toggle("is-excluded", ex);
-        btn.firstElementChild.textContent = ex ? "✕" : "+";
+    const bindExcludePicker = (pickerId, chipId, virtualBtnId, clearBtnId, attrName, datasetKey, targetSet) => {
+      const refresh = () => {
+        $(chipId).textContent = `已排除 ${targetSet.size} 个`;
+        $(chipId).className = `chip ${targetSet.size ? "tone-rose" : ""}`;
+        $(pickerId).querySelectorAll(`[${attrName}]`).forEach((btn) => {
+          const ex = targetSet.has(btn.dataset[datasetKey]);
+          btn.classList.toggle("is-excluded", ex);
+          btn.firstElementChild.textContent = ex ? "✕" : "+";
+        });
+      };
+      $(pickerId).querySelectorAll(`[${attrName}]`).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const name = btn.dataset[datasetKey];
+          if (targetSet.has(name)) targetSet.delete(name);
+          else targetSet.add(name);
+          refresh();
+        });
+      });
+      $(virtualBtnId).addEventListener("click", () => {
+        let added = 0;
+        allLibs.forEach((l) => { if (l.isVirtual) { targetSet.add(l.name); added++; } });
+        refresh();
+        C.toast(added > 0 ? `已勾选 ${added} 个虚拟库，请点击右上角「保存设置」` : "未检测到无物理路径的虚拟库，你也可以手动点击任意库排除");
+      });
+      $(clearBtnId).addEventListener("click", () => {
+        targetSet.clear();
+        refresh();
       });
     };
 
-    $("libPicker").querySelectorAll("[data-ex-lib]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const name = btn.dataset.exLib;
-        if (excludedSet.has(name)) excludedSet.delete(name);
-        else excludedSet.add(name);
-        refreshExUI();
-      });
-    });
-    $("btnExVirtual").addEventListener("click", () => {
-      let added = 0;
-      allLibs.forEach((l) => { if (l.isVirtual) { excludedSet.add(l.name); added++; } });
-      refreshExUI();
-      C.toast(added > 0 ? `已勾选 ${added} 个虚拟库，请点击右上角「保存设置」` : "未检测到无物理路径的虚拟库，你也可以手动点击任意库排除");
-    });
-    $("btnExClear").addEventListener("click", () => {
-      excludedSet.clear();
-      refreshExUI();
-    });
+    bindExcludePicker("scrapeLibPicker", "scrapeExCountChip", "btnScrapeExVirtual", "btnScrapeExClear", "data-scrape-ex-lib", "scrapeExLib", scrapeExcludedSet);
+    bindExcludePicker("libPicker", "exCountChip", "btnExVirtual", "btnExClear", "data-ex-lib", "exLib", excludedSet);
 
     $("btnSaveSettings").addEventListener("click", async (e) => {
       const btn = e.currentTarget;
@@ -1334,6 +1375,7 @@
             autoAnalyzeOnScan: $("cfgAutoScan").checked,
             deleteConcurrency: Number($("cfgDelConc").value) || 1,
             excludedLibraries: Array.from(excludedSet),
+            scrapeExcludedLibraries: Array.from(scrapeExcludedSet),
           },
         });
         C.toast("设置已保存，将在下一次极速直扫时生效");

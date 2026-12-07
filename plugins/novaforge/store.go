@@ -183,6 +183,9 @@ func (s *store) LoadPrefs() (PluginPrefs, bool, error) {
 	if p.ExcludedLibraries == nil {
 		p.ExcludedLibraries = []string{}
 	}
+	if p.ScrapeExcludedLibraries == nil {
+		p.ScrapeExcludedLibraries = []string{}
+	}
 	return p, true, nil
 }
 
@@ -190,6 +193,9 @@ func (s *store) LoadPrefs() (PluginPrefs, bool, error) {
 func (s *store) SavePrefs(p PluginPrefs, updatedAt string) error {
 	if p.ExcludedLibraries == nil {
 		p.ExcludedLibraries = []string{}
+	}
+	if p.ScrapeExcludedLibraries == nil {
+		p.ScrapeExcludedLibraries = []string{}
 	}
 	b, err := json.Marshal(p)
 	if err != nil {

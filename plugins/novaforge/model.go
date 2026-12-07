@@ -163,11 +163,12 @@ func (c ItemCounts) TotalMedia() int64 {
 
 // PluginPrefs 持久化在插件本地 SQLite 中的可编辑偏好设置（可在「连接与维护」页面直接修改）。
 type PluginPrefs struct {
-	DefaultVersionMode string   `json:"defaultVersionMode"` // single / dual
-	CrossLibraryDedup  bool     `json:"crossLibraryDedup"`
-	AutoAnalyzeOnScan  bool     `json:"autoAnalyzeOnScan"`
-	DeleteConcurrency  int      `json:"deleteConcurrency"`
-	ExcludedLibraries  []string `json:"excludedLibraries"`
+	DefaultVersionMode      string   `json:"defaultVersionMode"` // single / dual
+	CrossLibraryDedup       bool     `json:"crossLibraryDedup"`
+	AutoAnalyzeOnScan       bool     `json:"autoAnalyzeOnScan"`
+	DeleteConcurrency       int      `json:"deleteConcurrency"`
+	ExcludedLibraries       []string `json:"excludedLibraries"`
+	ScrapeExcludedLibraries []string `json:"scrapeExcludedLibraries"`
 }
 
 // LibraryInfo 返回给前端的媒体库基础信息（不包含物理路径）。

@@ -57,11 +57,12 @@ func (a *application) effectivePrefs() PluginPrefs {
 		conc = 1
 	}
 	def := PluginPrefs{
-		DefaultVersionMode: mode,
-		CrossLibraryDedup:  cross,
-		AutoAnalyzeOnScan:  c.Bool("autoAnalyzeOnScan"),
-		DeleteConcurrency:  conc,
-		ExcludedLibraries:  []string{},
+		DefaultVersionMode:      mode,
+		CrossLibraryDedup:       cross,
+		AutoAnalyzeOnScan:       c.Bool("autoAnalyzeOnScan"),
+		DeleteConcurrency:       conc,
+		ExcludedLibraries:       []string{},
+		ScrapeExcludedLibraries: []string{},
 	}
 	if a.store != nil {
 		if saved, ok, err := a.store.LoadPrefs(); err == nil && ok {
@@ -75,6 +76,9 @@ func (a *application) effectivePrefs() PluginPrefs {
 			}
 			if saved.ExcludedLibraries != nil {
 				def.ExcludedLibraries = saved.ExcludedLibraries
+			}
+			if saved.ScrapeExcludedLibraries != nil {
+				def.ScrapeExcludedLibraries = saved.ScrapeExcludedLibraries
 			}
 		}
 	}
@@ -92,6 +96,16 @@ func (a *application) crossLibraryDedup() bool {
 func (a *application) excludedLibrariesSet() map[string]bool {
 	out := map[string]bool{}
 	for _, name := range a.effectivePrefs().ExcludedLibraries {
+		if n := strings.TrimSpace(name); n != "" {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+func (a *application) scrapeExcludedLibrariesSet() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range a.effectivePrefs().ScrapeExcludedLibraries {
 		if n := strings.TrimSpace(name); n != "" {
 			out[n] = true
 		}

@@ -508,7 +508,8 @@ func TestSettingsAPIAndExcludedLibraries(t *testing.T) {
 			"crossLibraryDedup": true,
 			"autoAnalyzeOnScan": true,
 			"deleteConcurrency": 1,
-			"excludedLibraries": ["虚拟库", "4K原盘", "虚拟库"]
+			"excludedLibraries": ["虚拟库", "4K原盘", "虚拟库"],
+			"scrapeExcludedLibraries": ["自制视频", "纪录片", "自制视频"]
 		}`),
 	})
 	if resp.Status != http.StatusOK {
@@ -521,8 +522,174 @@ func TestSettingsAPIAndExcludedLibraries(t *testing.T) {
 	if len(prefs.ExcludedLibraries) != 2 {
 		t.Fatalf("expected deduplicated 2 excluded libs, got %+v", prefs.ExcludedLibraries)
 	}
+	if len(prefs.ScrapeExcludedLibraries) != 2 {
+		t.Fatalf("expected deduplicated 2 scrape excluded libs, got %+v", prefs.ScrapeExcludedLibraries)
+	}
 	exSet := app.excludedLibrariesSet()
 	if !exSet["虚拟库"] || !exSet["4K原盘"] {
 		t.Fatalf("unexpected excluded set: %+v", exSet)
+	}
+	scrapeExSet := app.scrapeExcludedLibrariesSet()
+	if !scrapeExSet["自制视频"] || !scrapeExSet["纪录片"] {
+		t.Fatalf("unexpected scrape excluded set: %+v", scrapeExSet)
+	}
+
+	bootResp := routes["GET /novaforge/api/bootstrap"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+	})
+	if bootResp.Status != http.StatusOK {
+		t.Fatalf("bootstrap status=%d body=%s", bootResp.Status, string(bootResp.Body))
+	}
+	var bootBody struct {
+		Config struct {
+			ExcludedLibraries       []string `json:"excludedLibraries"`
+			ScrapeExcludedLibraries []string `json:"scrapeExcludedLibraries"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(bootResp.Body, &bootBody); err != nil {
+		t.Fatalf("unmarshal bootstrap: %v", err)
+	}
+	if len(bootBody.Config.ScrapeExcludedLibraries) != 2 {
+		t.Fatalf("expected 2 scrapeExcludedLibraries in bootstrap, got %+v", bootBody.Config.ScrapeExcludedLibraries)
+	}
+
+	// 向后兼容：省略 scrapeExcludedLibraries 字段时不误清空已有配置
+	partialResp := routes["POST /novaforge/api/settings"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Body: []byte(`{
+			"defaultVersionMode": "single",
+			"crossLibraryDedup": false,
+			"autoAnalyzeOnScan": false,
+			"deleteConcurrency": 2,
+			"excludedLibraries": ["4K原盘"]
+		}`),
+	})
+	if partialResp.Status != http.StatusOK {
+		t.Fatalf("partial save settings status=%d body=%s", partialResp.Status, string(partialResp.Body))
+	}
+	afterPartial := app.effectivePrefs()
+	if len(afterPartial.ScrapeExcludedLibraries) != 2 {
+		t.Fatalf("expected scrapeExcludedLibraries preserved when omitted, got %+v", afterPartial.ScrapeExcludedLibraries)
+	}
+	if len(afterPartial.ExcludedLibraries) != 1 || afterPartial.ExcludedLibraries[0] != "4K原盘" {
+		t.Fatalf("expected excludedLibraries updated to [4K原盘], got %+v", afterPartial.ExcludedLibraries)
+	}
+
+	// 显式传空数组时允许清空
+	clearResp := routes["POST /novaforge/api/settings"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Body: []byte(`{
+			"defaultVersionMode": "single",
+			"crossLibraryDedup": false,
+			"autoAnalyzeOnScan": false,
+			"deleteConcurrency": 2,
+			"excludedLibraries": [],
+			"scrapeExcludedLibraries": []
+		}`),
+	})
+	if clearResp.Status != http.StatusOK {
+		t.Fatalf("clear settings status=%d body=%s", clearResp.Status, string(clearResp.Body))
+	}
+	afterClear := app.effectivePrefs()
+	if len(afterClear.ExcludedLibraries) != 0 || len(afterClear.ScrapeExcludedLibraries) != 0 {
+		t.Fatalf("expected both excluded lists cleared, got %+v", afterClear)
+	}
+}
+
+func TestScrapeExcludedLibrariesIndependentFromDedup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/emby/Items/Counts":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MovieCount":   3,
+				"SeriesCount":  0,
+				"EpisodeCount": 0,
+			})
+		case "/emby/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Name": "自制库", "ItemId": "libA", "CollectionType": "movies"},
+				{"Name": "电影库", "ItemId": "libB", "CollectionType": "movies"},
+			})
+		case "/emby/Items":
+			parentID := r.URL.Query().Get("ParentId")
+			var items []map[string]any
+			if parentID == "libA" {
+				items = []map[string]any{
+					{
+						"Id":          "mA1",
+						"Name":        "自制缺封面电影",
+						"Type":        "Movie",
+						"Path":        "/a/mA1.mkv",
+						"ProviderIds": map[string]string{"Tmdb": "999"},
+						"ImageTags":   map[string]string{},
+					},
+				}
+			} else if parentID == "libB" {
+				items = []map[string]any{
+					{
+						"Id":          "mB1",
+						"Name":        "正常库缺封面电影",
+						"Type":        "Movie",
+						"Path":        "/b/mB1.mkv",
+						"ProviderIds": map[string]string{"Tmdb": "999"},
+						"ImageTags":   map[string]string{},
+					},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items":            items,
+				"TotalRecordCount": len(items),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	app := newApplication()
+	app.store = st
+	app.setConfig(sdk.Config{
+		"serverUrl":         srv.URL,
+		"serverApiKey":      "test-key",
+		"crossLibraryDedup": true,
+	})
+	if err := st.SavePrefs(PluginPrefs{
+		DefaultVersionMode:      "single",
+		CrossLibraryDedup:       true,
+		DeleteConcurrency:       1,
+		ExcludedLibraries:       []string{},
+		ScrapeExcludedLibraries: []string{"自制库"},
+	}, app.clk.nowStamp()); err != nil {
+		t.Fatalf("SavePrefs: %v", err)
+	}
+
+	if _, err := app.executeFastScan(context.Background(), nil, "all", nil); err != nil {
+		t.Fatalf("executeFastScan(all): %v", err)
+	}
+
+	anoms, totalAnom, err := st.ListScrapeAnomalies(anomalyFilter{Page: 1, Size: 20})
+	if err != nil {
+		t.Fatalf("ListScrapeAnomalies: %v", err)
+	}
+	if totalAnom != 1 || len(anoms) != 1 || anoms[0].ItemID != "mB1" {
+		t.Fatalf("expected only mB1 anomaly (libA excluded), got total=%d items=%+v", totalAnom, anoms)
+	}
+
+	groups, totalGroups, err := st.ListDuplicateGroups(duplicateFilter{MinCount: 2, Page: 1, Size: 20})
+	if err != nil {
+		t.Fatalf("ListDuplicateGroups: %v", err)
+	}
+	if totalGroups != 1 || len(groups) != 1 || groups[0].Count != 2 {
+		t.Fatalf("expected 1 cross-library duplicate group (libA still included in dedup), got total=%d groups=%+v", totalGroups, groups)
 	}
 }

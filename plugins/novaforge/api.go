@@ -197,8 +197,9 @@ func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
 			"defaultVersionMode": prefs.DefaultVersionMode,
 			"crossLibraryDedup":  prefs.CrossLibraryDedup,
 			"autoAnalyzeOnScan":  prefs.AutoAnalyzeOnScan,
-			"deleteConcurrency":  prefs.DeleteConcurrency,
-			"excludedLibraries":  prefs.ExcludedLibraries,
+			"deleteConcurrency":       prefs.DeleteConcurrency,
+			"excludedLibraries":       prefs.ExcludedLibraries,
+			"scrapeExcludedLibraries": prefs.ScrapeExcludedLibraries,
 		},
 		"cache":          cacheStats,
 		"scrapeSummary":  anomalySum,
@@ -312,22 +313,71 @@ func (a *application) librariesAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 
 // saveSettingsAPI 在「连接与维护」页面直接保存插件巡检与查重设置（本地 SQLite 持久化）。
 func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
-	var req PluginPrefs
-	if err := json.Unmarshal(r.Body, &req); err != nil {
+	var body struct {
+		DefaultVersionMode      string    `json:"defaultVersionMode"`
+		CrossLibraryDedup       bool      `json:"crossLibraryDedup"`
+		AutoAnalyzeOnScan       bool      `json:"autoAnalyzeOnScan"`
+		DeleteConcurrency       int       `json:"deleteConcurrency"`
+		ExcludedLibraries       *[]string `json:"excludedLibraries"`
+		ScrapeExcludedLibraries *[]string `json:"scrapeExcludedLibraries"`
+	}
+	if err := json.Unmarshal(r.Body, &body); err != nil {
 		return fail(http.StatusBadRequest, "设置参数格式不正确")
 	}
-	if req.DefaultVersionMode != "single" && req.DefaultVersionMode != "dual" {
+	if body.DefaultVersionMode != "single" && body.DefaultVersionMode != "dual" {
 		return fail(http.StatusBadRequest, "默认重复判定模式仅支持 single 或 dual")
 	}
-	if req.DeleteConcurrency < 1 || req.DeleteConcurrency > 5 {
+	if body.DeleteConcurrency < 1 || body.DeleteConcurrency > 5 {
 		return fail(http.StatusBadRequest, "批量清理并发数必须在 1 到 5 之间")
 	}
-	if len(req.ExcludedLibraries) > 200 {
-		return fail(http.StatusBadRequest, "排除媒体库数量超出上限")
+	cur := a.effectivePrefs()
+	rawDupLibs := cur.ExcludedLibraries
+	if body.ExcludedLibraries != nil {
+		rawDupLibs = *body.ExcludedLibraries
+	}
+	rawScrapeLibs := cur.ScrapeExcludedLibraries
+	if body.ScrapeExcludedLibraries != nil {
+		rawScrapeLibs = *body.ScrapeExcludedLibraries
+	}
+	cleanDupLibs, err := sanitizeExcludedLibraries(rawDupLibs)
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	cleanScrapeLibs, err := sanitizeExcludedLibraries(rawScrapeLibs)
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	req := PluginPrefs{
+		DefaultVersionMode:      body.DefaultVersionMode,
+		CrossLibraryDedup:       body.CrossLibraryDedup,
+		AutoAnalyzeOnScan:       body.AutoAnalyzeOnScan,
+		DeleteConcurrency:       body.DeleteConcurrency,
+		ExcludedLibraries:       cleanDupLibs,
+		ScrapeExcludedLibraries: cleanScrapeLibs,
+	}
+
+	if err := a.store.SavePrefs(req, a.clk.nowStamp()); err != nil {
+		return fail(http.StatusInternalServerError, "保存设置失败")
+	}
+	if h != nil {
+		h.Info("管理员在页面更新了 NovaForge 巡检设置", "user", r.User.Name,
+			"crossLibraryDedup", req.CrossLibraryDedup,
+			"excludedCount", len(cleanDupLibs),
+			"scrapeExcludedCount", len(cleanScrapeLibs))
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"saved": true,
+		"prefs": req,
+	})
+}
+
+func sanitizeExcludedLibraries(rawList []string) ([]string, error) {
+	if len(rawList) > 200 {
+		return nil, fmt.Errorf("排除媒体库数量超出上限")
 	}
 	seen := map[string]struct{}{}
-	cleanLibs := make([]string, 0, len(req.ExcludedLibraries))
-	for _, raw := range req.ExcludedLibraries {
+	clean := make([]string, 0, len(rawList))
+	for _, raw := range rawList {
 		name := strings.TrimSpace(raw)
 		if name == "" || len(name) > 120 {
 			continue
@@ -336,21 +386,9 @@ func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response
 			continue
 		}
 		seen[name] = struct{}{}
-		cleanLibs = append(cleanLibs, name)
+		clean = append(clean, name)
 	}
-	req.ExcludedLibraries = cleanLibs
-
-	if err := a.store.SavePrefs(req, a.clk.nowStamp()); err != nil {
-		return fail(http.StatusInternalServerError, "保存设置失败")
-	}
-	if h != nil {
-		h.Info("管理员在页面更新了 NovaForge 巡检设置", "user", r.User.Name,
-			"crossLibraryDedup", req.CrossLibraryDedup, "excludedCount", len(cleanLibs))
-	}
-	return sdk.JSON(http.StatusOK, map[string]any{
-		"saved": true,
-		"prefs": req,
-	})
+	return clean, nil
 }
 
 func (a *application) analyzeScrapeAPI(h *sdk.Host, _ *sdk.Request) *sdk.Response {
