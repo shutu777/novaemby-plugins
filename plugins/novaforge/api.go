@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -28,7 +29,7 @@ func fail(status int, message string) *sdk.Response {
 	return sdk.JSON(status, map[string]any{"error": message})
 }
 
-var uiViewPaths = []string{"/overview", "/scrape", "/duplicates", "/settings"}
+var uiViewPaths = []string{"/overview", "/scrape", "/duplicates", "/probe", "/settings"}
 
 func (a *application) assetVersion() string {
 	a.mu.RLock()
@@ -107,6 +108,7 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"GET /novaforge/overview":   func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/scrape":     func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/duplicates": func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/probe":      func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/settings":   func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/app.js":     a.static("app.js", "text/javascript; charset=utf-8"),
 		"GET /novaforge/core.js":    a.static("core.js", "text/javascript; charset=utf-8"),
@@ -129,6 +131,10 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"GET /novaforge/api/duplicate-media":                   a.ready(a.listDuplicatesAPI),
 		"GET /novaforge/api/duplicate-media/preview":           a.ready(a.previewDuplicateCleanupAPI),
 		"POST /novaforge/api/duplicate-media/cleanup":          a.ready(a.cleanupDuplicatesAPI),
+		"GET /novaforge/api/probe-failures":                    a.ready(a.probeFailuresAPI),
+		"GET /novaforge/api/probe-failures/export":             a.ready(a.exportProbeFailuresAPI),
+		"GET /novaforge/api/probe-failures/settings":           a.ready(a.probeSettingsAPI),
+		"POST /novaforge/api/probe-failures/settings":          a.ready(a.saveProbeSettingsAPI),
 		"POST /novaforge/api/cache/clear":                      a.ready(a.clearCacheAPI),
 	}
 
@@ -775,6 +781,157 @@ func (a *application) clearCacheAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 		h.Info("管理员已清空 NovaForge 本地分析缓存", "user", r.User.Name)
 	}
 	return sdk.JSON(http.StatusOK, map[string]any{"cleared": true})
+}
+
+func parseProbeFailuresQuery(r *sdk.Request) ProbeFailuresQuery {
+	return ProbeFailuresQuery{
+		Scope:     strings.TrimSpace(r.Query.Get("scope")),
+		LibraryID: strings.TrimSpace(r.Query.Get("libraryId")),
+		Kind:      strings.TrimSpace(r.Query.Get("kind")),
+		Category:  strings.TrimSpace(r.Query.Get("category")),
+		After:     r.Query.Get("after"),
+		Limit:     atoiDefault(r.Query.Get("limit"), 0),
+	}
+}
+
+// probeFailuresAPI 查询宿主探测失败明细（NovaEmby 0.17.75+；低版本宿主返回 supported=false 优雅降级）。
+func (a *application) probeFailuresAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	q := parseProbeFailuresQuery(r)
+	if _, err := q.values(nil); err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	ctx, cancel := context.WithTimeout(r.Context, 20*time.Second)
+	defer cancel()
+
+	res, err := client.ProbeFailures(ctx, q)
+	if err != nil {
+		if errors.Is(err, errProbeNotSupported) {
+			return sdk.JSON(http.StatusOK, map[string]any{
+				"supported":  false,
+				"minVersion": "0.17.75",
+				"message":    err.Error(),
+				"items":      []any{},
+			})
+		}
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"supported": true,
+		"items":     res.Items,
+		"next":      res.Next,
+	})
+}
+
+// exportProbeFailuresAPI 导出探测失败 CSV（透传宿主筛选；仅显式 includePath=true 才包含容器路径）。
+func (a *application) exportProbeFailuresAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	q := parseProbeFailuresQuery(r)
+	includePath := strings.EqualFold(strings.TrimSpace(r.Query.Get("includePath")), "true")
+	if _, err := q.values(&includePath); err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	ctx, cancel := context.WithTimeout(r.Context, 45*time.Second)
+	defer cancel()
+
+	csvBytes, ct, err := client.ExportProbeFailuresCSV(ctx, q, includePath)
+	if err != nil {
+		if errors.Is(err, errProbeNotSupported) {
+			return fail(http.StatusNotImplemented, err.Error())
+		}
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	scope := q.Scope
+	if scope != "history" {
+		scope = "current"
+	}
+	filename := fmt.Sprintf("novaforge-probe-failures-%s-%s.csv", scope, time.Now().Format("20060102"))
+	resp := sdk.Bytes(http.StatusOK, ct, csvBytes)
+	resp.Header.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	return resp
+}
+
+// probeSettingsAPI 读取宿主探测失败历史保留天数设置。
+func (a *application) probeSettingsAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	ctx, cancel := context.WithTimeout(r.Context, 15*time.Second)
+	defer cancel()
+
+	settings, err := client.MetadataSettings(ctx)
+	if err != nil {
+		if errors.Is(err, errProbeNotSupported) {
+			return sdk.JSON(http.StatusOK, map[string]any{
+				"supported":        false,
+				"minVersion":       "0.17.75",
+				"probeHistoryDays": 7,
+			})
+		}
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	days := 7
+	if v, ok := settings["probeHistoryDays"]; ok {
+		switch n := v.(type) {
+		case float64:
+			if int(n) > 0 {
+				days = int(n)
+			}
+		case int:
+			if n > 0 {
+				days = n
+			}
+		}
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"supported":        true,
+		"probeHistoryDays": days,
+		"settings":         settings,
+	})
+}
+
+// saveProbeSettingsAPI 更新宿主 probeHistoryDays 配置，并记录审计日志。
+func (a *application) saveProbeSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	var body struct {
+		ProbeHistoryDays int `json:"probeHistoryDays"`
+	}
+	if err := json.Unmarshal(r.Body, &body); err != nil {
+		return fail(http.StatusBadRequest, "参数格式不正确")
+	}
+	if body.ProbeHistoryDays < 1 || body.ProbeHistoryDays > 365 {
+		return fail(http.StatusBadRequest, "探测失败历史保留天数必须在 1 到 365 之间")
+	}
+	ctx, cancel := context.WithTimeout(r.Context, 15*time.Second)
+	defer cancel()
+
+	updated, err := client.UpdateProbeHistoryDays(ctx, body.ProbeHistoryDays)
+	if err != nil {
+		if errors.Is(err, errProbeNotSupported) {
+			return fail(http.StatusNotImplemented, err.Error())
+		}
+		return fail(http.StatusBadGateway, err.Error())
+	}
+	if h != nil {
+		h.Info("管理员更新宿主探测失败历史保留天数", "user", r.User.Name, "probeHistoryDays", body.ProbeHistoryDays)
+		_ = h.Activity(r.Context, "NovaForge 探测失败保留天数已更新",
+			fmt.Sprintf("管理员 %s 将 probeHistoryDays 设置为 %d 天", r.User.Name, body.ProbeHistoryDays), "info")
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"saved":            true,
+		"probeHistoryDays": body.ProbeHistoryDays,
+		"settings":         updated,
+	})
 }
 
 func sanitizeIDList(ids []string) []string {

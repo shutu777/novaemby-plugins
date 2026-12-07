@@ -693,3 +693,183 @@ func TestScrapeExcludedLibrariesIndependentFromDedup(t *testing.T) {
 		t.Fatalf("expected 1 cross-library duplicate group (libA still included in dedup), got total=%d groups=%+v", totalGroups, groups)
 	}
 }
+
+func TestProbeFailuresAPIAndSettings(t *testing.T) {
+	var savedDays int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Emby-Token") != "test-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/admin/metadata/probe/failures":
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("scope") != "history" ||
+				r.URL.Query().Get("kind") != "strm" ||
+				r.URL.Query().Get("libraryId") != "lib1" ||
+				r.URL.Query().Get("category") != "timeout" ||
+				r.URL.Query().Get("after") != "cursor-1" {
+				t.Errorf("unexpected query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"itemId":      "item-99",
+						"name":        "测试电影.strm",
+						"kind":        "strm",
+						"libraryId":   "lib1",
+						"libraryName": "网盘电影",
+						"category":    "timeout",
+						"message":     "probe timeout",
+					},
+				},
+				"next": "cursor-2",
+			})
+		case "/api/v1/admin/metadata/probe/failures/export":
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			if r.URL.Query().Get("includePath") == "true" {
+				_, _ = w.Write([]byte("name,kind,path\n测试电影.strm,strm,/media/test.strm\n"))
+			} else {
+				_, _ = w.Write([]byte("name,kind\n测试电影.strm,strm\n"))
+			}
+		case "/api/v1/admin/metadata/settings":
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				days := 7
+				if savedDays > 0 {
+					days = savedDays
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"probeHistoryDays": days})
+				return
+			}
+			if r.Method == http.MethodPut {
+				var body struct {
+					ProbeHistoryDays int `json:"probeHistoryDays"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, "bad body", http.StatusBadRequest)
+					return
+				}
+				savedDays = body.ProbeHistoryDays
+				_ = json.NewEncoder(w).Encode(map[string]any{"probeHistoryDays": savedDays})
+				return
+			}
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	app := newApplication()
+	app.store = st
+	app.setConfig(sdk.Config{"serverUrl": srv.URL, "serverApiKey": "test-key"})
+	routes := app.routes()
+	admin := &sdk.User{ID: "u1", Name: "admin", IsAdmin: true}
+
+	// 1. 正常查询 + 游标透传
+	resp := routes["GET /novaforge/api/probe-failures"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Query: url.Values{
+			"scope":     {"history"},
+			"kind":      {"strm"},
+			"libraryId": {"lib1"},
+			"category":  {"timeout"},
+			"after":     {"cursor-1"},
+		},
+	})
+	if resp.Status != http.StatusOK {
+		t.Fatalf("probe-failures status=%d body=%s", resp.Status, string(resp.Body))
+	}
+	var listRes struct {
+		Supported bool             `json:"supported"`
+		Items     []map[string]any `json:"items"`
+		Next      string           `json:"next"`
+	}
+	if err := json.Unmarshal(resp.Body, &listRes); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !listRes.Supported || len(listRes.Items) != 1 || listRes.Next != "cursor-2" {
+		t.Fatalf("unexpected probe-failures result: %+v", listRes)
+	}
+
+	// 2. 非法 scope 拦截
+	badResp := routes["GET /novaforge/api/probe-failures"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Query:   url.Values{"scope": {"invalid"}},
+	})
+	if badResp.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid scope, got %d", badResp.Status)
+	}
+
+	// 3. CSV 导出（不含路径 vs 含路径）
+	expNoPath := routes["GET /novaforge/api/probe-failures/export"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Query:   url.Values{"scope": {"current"}, "kind": {"strm"}},
+	})
+	if expNoPath.Status != http.StatusOK || strings.Contains(string(expNoPath.Body), "/media/test.strm") {
+		t.Fatalf("export without path unexpected: status=%d body=%s", expNoPath.Status, string(expNoPath.Body))
+	}
+	expWithPath := routes["GET /novaforge/api/probe-failures/export"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Query:   url.Values{"scope": {"current"}, "kind": {"strm"}, "includePath": {"true"}},
+	})
+	if expWithPath.Status != http.StatusOK || !strings.Contains(string(expWithPath.Body), "/media/test.strm") {
+		t.Fatalf("export with path unexpected: status=%d body=%s", expWithPath.Status, string(expWithPath.Body))
+	}
+
+	// 4. 读取与修改 probeHistoryDays
+	getSet := routes["GET /novaforge/api/probe-failures/settings"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+	})
+	if getSet.Status != http.StatusOK || !strings.Contains(string(getSet.Body), `"probeHistoryDays":7`) {
+		t.Fatalf("get settings unexpected: status=%d body=%s", getSet.Status, string(getSet.Body))
+	}
+	saveSet := routes["POST /novaforge/api/probe-failures/settings"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Body:    []byte(`{"probeHistoryDays":14}`),
+	})
+	if saveSet.Status != http.StatusOK || savedDays != 14 {
+		t.Fatalf("save settings unexpected: status=%d savedDays=%d body=%s", saveSet.Status, savedDays, string(saveSet.Body))
+	}
+}
+
+func TestProbeFailuresUnsupportedHostGracefulDegrade(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	app := newApplication()
+	app.store = st
+	app.setConfig(sdk.Config{"serverUrl": srv.URL, "serverApiKey": "test-key"})
+	routes := app.routes()
+	admin := &sdk.User{ID: "u1", Name: "admin", IsAdmin: true}
+
+	resp := routes["GET /novaforge/api/probe-failures"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Query:   url.Values{"scope": {"current"}},
+	})
+	if resp.Status != http.StatusOK || !strings.Contains(string(resp.Body), `"supported":false`) {
+		t.Fatalf("expected graceful degrade supported=false, got status=%d body=%s", resp.Status, string(resp.Body))
+	}
+}

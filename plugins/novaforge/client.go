@@ -140,19 +140,30 @@ func (e *hostHTTPError) Error() string {
 // do 执行对宿主的 HTTP 请求。path 必须以 "/" 开头。
 // 返回响应体字节；绝不在错误消息中暴露 API Key。
 func (c *novaClient) do(ctx context.Context, method, reqPath string) ([]byte, int, string, error) {
+	return c.doWithBody(ctx, method, reqPath, nil, "")
+}
+
+func (c *novaClient) doWithBody(ctx context.Context, method, reqPath string, reqBody []byte, contentType string) ([]byte, int, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return c.doOnce(ctx, c.baseURL, method, reqPath)
+	return c.doOnce(ctx, c.baseURL, method, reqPath, reqBody, contentType)
 }
 
-func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string) ([]byte, int, string, error) {
-	req, err := http.NewRequestWithContext(ctx, method, base+reqPath, nil)
+func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string, reqBody []byte, contentType string) ([]byte, int, string, error) {
+	var bodyReader io.Reader
+	if len(reqBody) > 0 {
+		bodyReader = strings.NewReader(string(reqBody))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+reqPath, bodyReader)
 	if err != nil {
 		return nil, 0, "", fmt.Errorf("构造宿主请求失败: %w", err)
 	}
 	req.Header.Set("X-Emby-Token", c.apiKey)
 	req.Header.Set("Accept", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -582,4 +593,177 @@ func (c *novaClient) DownloadRemoteImage(ctx context.Context, itemID, imageType,
 	}
 	_, _, _, err = c.do(ctx, http.MethodPost, "/emby/Items/"+url.PathEscape(itemID)+"/RemoteImages/Download?"+q.Encode())
 	return err
+}
+
+// errProbeNotSupported 表示当前 NovaEmby 宿主版本低于 0.17.75，未提供探测失败明细管理接口。
+var errProbeNotSupported = errors.New("当前 NovaEmby 宿主版本不支持探测失败明细接口（需 0.17.75 或更新版本）")
+
+func isProbeUnsupportedStatus(err error) bool {
+	var he *hostHTTPError
+	if errors.As(err, &he) {
+		return he.Status == http.StatusNotFound || he.Status == http.StatusNotImplemented
+	}
+	return false
+}
+
+// ProbeFailuresQuery 对应 NovaEmby 0.17.75+ /api/v1/admin/metadata/probe/failures 的查询参数。
+type ProbeFailuresQuery struct {
+	Scope     string
+	LibraryID string
+	Kind      string
+	Category  string
+	After     string
+	Limit     int
+}
+
+func (q ProbeFailuresQuery) values(includePath *bool) (url.Values, error) {
+	v := url.Values{}
+	scope := strings.TrimSpace(q.Scope)
+	if scope == "" {
+		scope = "current"
+	}
+	if scope != "current" && scope != "history" {
+		return nil, errors.New("scope 仅支持 current 或 history")
+	}
+	v.Set("scope", scope)
+
+	if lib := strings.TrimSpace(q.LibraryID); lib != "" {
+		if len(lib) > 128 {
+			return nil, errors.New("libraryId 长度超出限制")
+		}
+		v.Set("libraryId", lib)
+	}
+	if kind := strings.TrimSpace(q.Kind); kind != "" {
+		if kind != "file" && kind != "strm" {
+			return nil, errors.New("kind 仅支持 file 或 strm")
+		}
+		v.Set("kind", kind)
+	}
+	if cat := strings.TrimSpace(q.Category); cat != "" {
+		if len(cat) > 128 {
+			return nil, errors.New("category 长度超出限制")
+		}
+		v.Set("category", cat)
+	}
+	if after := q.After; after != "" {
+		if len(after) > 512 {
+			return nil, errors.New("after 游标长度超出限制")
+		}
+		v.Set("after", after)
+	}
+	if q.Limit > 0 {
+		limit := q.Limit
+		if limit > 200 {
+			limit = 200
+		}
+		v.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if includePath != nil && *includePath {
+		v.Set("includePath", "true")
+	}
+	return v, nil
+}
+
+// ProbeFailuresResult 透传宿主的 items 与可选 next 游标，保持对宿主字段演进的兼容性。
+type ProbeFailuresResult struct {
+	Items []map[string]any `json:"items"`
+	Next  string           `json:"next,omitempty"`
+}
+
+// ProbeFailures 查询宿主探测失败明细（NovaEmby 0.17.75 起，插件开发教程 5.2 节）。
+func (c *novaClient) ProbeFailures(ctx context.Context, q ProbeFailuresQuery) (*ProbeFailuresResult, error) {
+	vals, err := q.values(nil)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Items []map[string]any `json:"items"`
+		Next  any              `json:"next"`
+	}
+	if err := c.getJSON(ctx, "/api/v1/admin/metadata/probe/failures?"+vals.Encode(), &raw); err != nil {
+		if isProbeUnsupportedStatus(err) {
+			return nil, errProbeNotSupported
+		}
+		return nil, err
+	}
+	items := raw.Items
+	if items == nil {
+		items = []map[string]any{}
+	}
+	nextStr := ""
+	switch nv := raw.Next.(type) {
+	case string:
+		nextStr = nv
+	case float64:
+		nextStr = fmt.Sprintf("%.0f", nv)
+	}
+	return &ProbeFailuresResult{
+		Items: items,
+		Next:  nextStr,
+	}, nil
+}
+
+// ExportProbeFailuresCSV 导出全部符合筛选条件的探测失败 CSV（默认不含容器路径，仅显式传 includePath=true 才包含）。
+func (c *novaClient) ExportProbeFailuresCSV(ctx context.Context, q ProbeFailuresQuery, includePath bool) ([]byte, string, error) {
+	q.After = ""
+	q.Limit = 0
+	vals, err := q.values(&includePath)
+	if err != nil {
+		return nil, "", err
+	}
+	body, _, ct, err := c.do(ctx, http.MethodGet, "/api/v1/admin/metadata/probe/failures/export?"+vals.Encode())
+	if err != nil {
+		if isProbeUnsupportedStatus(err) {
+			return nil, "", errProbeNotSupported
+		}
+		return nil, "", err
+	}
+	if ct == "" {
+		ct = "text/csv; charset=utf-8"
+	}
+	return body, ct, nil
+}
+
+// MetadataSettings 读取宿主元数据设置（含 probeHistoryDays，默认 7 天）。
+func (c *novaClient) MetadataSettings(ctx context.Context) (map[string]any, error) {
+	var raw map[string]any
+	if err := c.getJSON(ctx, "/api/v1/admin/metadata/settings", &raw); err != nil {
+		if isProbeUnsupportedStatus(err) {
+			return nil, errProbeNotSupported
+		}
+		return nil, err
+	}
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	return raw, nil
+}
+
+// UpdateProbeHistoryDays 部分修改宿主的探测失败历史保留天数（PUT /api/v1/admin/metadata/settings）。
+func (c *novaClient) UpdateProbeHistoryDays(ctx context.Context, days int) (map[string]any, error) {
+	if days < 1 || days > 365 {
+		return nil, errors.New("失败历史保留天数必须在 1 到 365 之间")
+	}
+	payload, err := json.Marshal(map[string]int{"probeHistoryDays": days})
+	if err != nil {
+		return nil, err
+	}
+	body, status, ct, err := c.doWithBody(ctx, http.MethodPut, "/api/v1/admin/metadata/settings", payload, "application/json")
+	if err != nil {
+		if isProbeUnsupportedStatus(err) {
+			return nil, errProbeNotSupported
+		}
+		return nil, err
+	}
+	if len(body) == 0 {
+		return map[string]any{"probeHistoryDays": days}, nil
+	}
+	if ct != "" && !strings.Contains(ct, "json") {
+		return nil, fmt.Errorf("宿主接口返回了非 JSON 响应（状态 %d，%s）", status, ct)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		return map[string]any{"probeHistoryDays": days}, nil
+	}
+	return out, nil
 }

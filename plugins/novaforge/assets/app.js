@@ -30,6 +30,20 @@
       data: null,
       openGroups: {},
     },
+    probe: {
+      scope: "current", // current | history
+      kind: "",         // "" | strm | file
+      libraryId: "",
+      category: "",
+      after: "",
+      cursorStack: [],
+      next: "",
+      includePath: false,
+      historyDays: 7,
+      settingsLoaded: false,
+      supported: true,
+      data: null,
+    },
     testConn: null,
     libraries: null,
     modalCleanup: null,
@@ -205,7 +219,7 @@
     bd.hidden = dc === 0;
   }
 
-  const VALID_VIEWS = new Set(["overview", "scrape", "duplicates", "settings"]);
+  const VALID_VIEWS = new Set(["overview", "scrape", "duplicates", "probe", "settings"]);
 
   function getBasePath() {
     try {
@@ -276,6 +290,15 @@
       state.dup.q = params.get("q") || "";
       const p = parseInt(params.get("page") || "1", 10);
       state.dup.page = Number.isFinite(p) && p >= 1 ? p : 1;
+    } else if (view === "probe") {
+      const scope = params.get("scope");
+      state.probe.scope = scope === "history" ? "history" : "current";
+      const kind = params.get("kind");
+      state.probe.kind = (kind === "strm" || kind === "file") ? kind : "";
+      state.probe.libraryId = params.get("libraryId") || "";
+      state.probe.category = params.get("category") || "";
+      state.probe.after = "";
+      state.probe.cursorStack = [];
     }
   }
 
@@ -295,6 +318,12 @@
       if (f.library) qs.set("library", f.library);
       if (f.q) qs.set("q", f.q);
       if (f.page > 1) qs.set("page", String(f.page));
+    } else if (view === "probe") {
+      const f = state.probe;
+      if (f.scope === "history") qs.set("scope", "history");
+      if (f.kind) qs.set("kind", f.kind);
+      if (f.libraryId) qs.set("libraryId", f.libraryId);
+      if (f.category) qs.set("category", f.category);
     }
     return qs;
   }
@@ -336,6 +365,7 @@
       if (state.view === "overview") renderOverview();
       else if (state.view === "scrape") await renderScrapeView();
       else if (state.view === "duplicates") await renderDuplicateView();
+      else if (state.view === "probe") await renderProbeView();
       else if (state.view === "settings") await renderSettingsView();
     } catch (e) {
       showError(e.message);
@@ -1158,6 +1188,296 @@
     };
 
     loadPage();
+  }
+
+  // ───── 视图 3.5：探测失败明细（NovaEmby 0.17.75+） ─────
+
+  function pickField(obj, keys) {
+    if (!obj || typeof obj !== "object") return "";
+    for (const k of keys) {
+      const v = obj[k];
+      if (v !== undefined && v !== null && String(v).trim() !== "") return String(v).trim();
+    }
+    return "";
+  }
+
+  function formatProbeTime(raw) {
+    if (!raw) return "—";
+    const s = String(raw).trim();
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime()) && /[-T:]/.test(s)) {
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    return s;
+  }
+
+  function normalizeProbeItem(raw, libMap) {
+    const itemId = pickField(raw, ["itemId", "item_id", "mediaItemId", "media_item_id"]);
+    const name = pickField(raw, ["name", "itemName", "item_name", "title", "fileName", "file_name"])
+      || pickField(raw, ["path", "filePath", "file_path", "relPath", "relativePath"])
+      || (itemId ? `#${itemId}` : "未命名条目");
+    const kind = pickField(raw, ["kind", "sourceKind", "source_kind", "mediaKind"]).toLowerCase();
+    const libraryId = pickField(raw, ["libraryId", "library_id"]);
+    const libraryName = pickField(raw, ["libraryName", "library_name"]) || (libraryId && libMap[libraryId]) || libraryId || "未分组";
+    const category = pickField(raw, ["category", "errorCategory", "error_category", "code", "reasonCode"]) || "未分类";
+    const message = pickField(raw, ["message", "error", "detail", "reason", "errorMessage", "error_message"]) || "—";
+    const path = pickField(raw, ["path", "filePath", "file_path", "relPath", "relativePath"]);
+    const failedAt = pickField(raw, ["failedAt", "failed_at", "lastFailedAt", "last_failed_at", "updatedAt", "updated_at", "createdAt", "created_at", "time", "timestamp"]);
+    const attempts = pickField(raw, ["attempts", "failCount", "fail_count", "count", "retryCount"]);
+    return { itemId, name, kind, libraryId, libraryName, category, message, path, failedAt, attempts };
+  }
+
+  async function renderProbeView() {
+    const activeEl = document.activeElement;
+    const keepFocus = activeEl && activeEl.id === "pbCatInput";
+    const selPos = keepFocus ? activeEl.selectionStart : null;
+
+    const f = state.probe;
+    if (state.libraries === null) {
+      try {
+        const lr = await C.api("./api/libraries");
+        state.libraries = lr.libraries || [];
+      } catch {
+        state.libraries = [];
+      }
+    }
+
+    const qs = new URLSearchParams({ scope: f.scope });
+    if (f.libraryId) qs.set("libraryId", f.libraryId);
+    if (f.kind) qs.set("kind", f.kind);
+    if (f.category) qs.set("category", f.category);
+    if (f.after) qs.set("after", f.after);
+
+    const reqs = [C.api(`./api/probe-failures?${qs.toString()}`)];
+    if (!f.settingsLoaded) {
+      reqs.push(C.api("./api/probe-failures/settings").catch(() => null));
+    }
+    const [data, setRes] = await Promise.all(reqs);
+    f.data = data;
+    f.supported = data.supported !== false;
+    f.next = data.next || "";
+    if (setRes && typeof setRes === "object") {
+      f.settingsLoaded = true;
+      if (C.num(setRes.probeHistoryDays) > 0) f.historyDays = C.num(setRes.probeHistoryDays);
+    }
+    syncURL("replace");
+
+    const allLibs = state.libraries || [];
+    const libMap = {};
+    allLibs.forEach((l) => { if (l.id) libMap[l.id] = l.name; });
+
+    if (!f.supported) {
+      $("view").innerHTML = `<div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">探测失败明细（STRM / 本地文件）</h2>
+              <p class="card-sub">读取宿主媒体探测失败记录，不增加任何扫库或同步耗时</p>
+            </div>
+          </div>
+          ${C.empty(
+            "当前 NovaEmby 宿主版本暂不支持探测失败明细接口",
+            "该能力需要 NovaEmby 0.17.75 或更新版本（插件开发教程 5.2 节）。升级宿主后即可在此筛选失效 STRM、坏文件并导出 CSV，无需更新本插件。"
+          )}
+        </section>
+      </div>`;
+      return;
+    }
+
+    const rawItems = Array.isArray(data.items) ? data.items : [];
+    const items = rawItems.map((it) => normalizeProbeItem(it, libMap));
+    const pageNo = f.cursorStack.length + 1;
+
+    const libOptions = `<option value="">全部媒体库</option>` + allLibs
+      .filter((l) => l.id)
+      .map((l) => `<option value="${C.esc(l.id)}"${f.libraryId === l.id ? " selected" : ""}>${C.esc(l.name)}</option>`)
+      .join("");
+
+    const exportQS = new URLSearchParams({ scope: f.scope });
+    if (f.libraryId) exportQS.set("libraryId", f.libraryId);
+    if (f.kind) exportQS.set("kind", f.kind);
+    if (f.category) exportQS.set("category", f.category);
+    if (f.includePath) exportQS.set("includePath", "true");
+    const exportHref = new URL(`./api/probe-failures/export?${exportQS.toString()}`, document.baseURI).toString();
+
+    let tableHTML = "";
+    if (!items.length) {
+      tableHTML = C.empty(
+        f.scope === "history" ? "暂无探测失败历史记录" : "当前没有探测失败条目",
+        "宿主在扫库或探测媒体信息时若遇到失效 STRM 或损坏文件，会自动记录并展示在这里。"
+      );
+    } else {
+      tableHTML = `<div class="table-wrap"><table>
+        <thead><tr>
+          <th>媒体 / 文件</th>
+          <th>来源</th>
+          <th>媒体库</th>
+          <th>失败分类</th>
+          <th>错误明细</th>
+          <th>时间</th>
+          <th>操作</th>
+        </tr></thead>
+        <tbody>${items.map((it) => {
+          const kindBadge = it.kind === "strm"
+            ? `<span class="chip tone-amber">STRM</span>`
+            : it.kind === "file"
+              ? `<span class="chip tone-accent">本地文件</span>`
+              : `<span class="chip">${C.esc(it.kind || "未知")}</span>`;
+          const subPath = it.path && it.path !== it.name
+            ? `<div class="media-path" data-copy="${C.esc(it.path)}" title="${C.esc(it.path)}">${C.esc(it.path)}</div>`
+            : "";
+          const attemptTag = it.attempts ? ` <span class="chip" title="失败次数">×${C.esc(it.attempts)}</span>` : "";
+          return `<tr>
+            <td>
+              <div style="min-width:180px;max-width:320px;">
+                <div class="media-title" data-copy="${C.esc(it.name)}" title="点击复制">${C.esc(it.name)}</div>
+                ${subPath}
+              </div>
+            </td>
+            <td>${kindBadge}</td>
+            <td>${C.esc(it.libraryName)}</td>
+            <td><span class="chip tone-rose">${C.esc(it.category)}</span>${attemptTag}</td>
+            <td><div style="max-width:340px;font-size:12.5px;color:var(--text-2);word-break:break-word;" data-copy="${C.esc(it.message)}" title="点击复制错误详情">${C.esc(it.message)}</div></td>
+            <td class="tabular" style="white-space:nowrap;font-size:12.5px;color:var(--muted);">${C.esc(formatProbeTime(it.failedAt))}</td>
+            <td>
+              <div class="row-actions">
+                ${it.itemId ? `<a class="btn btn-ghost small" href="${C.novaItemURL(it.itemId)}" target="_blank" rel="noopener noreferrer">${C.icon("external", 14)}<span>Nova</span></a>` : `<span style="font-size:12px;color:var(--muted);">—</span>`}
+              </div>
+            </td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>`;
+    }
+
+    const hasPrev = f.cursorStack.length > 0;
+    const hasNext = Boolean(f.next);
+    const pagerHTML = (hasPrev || hasNext) ? `<div class="pager">
+      <button type="button" class="btn small" id="pbPrev" ${hasPrev ? "" : "disabled"}>上一页</button>
+      <span class="tabular">第 ${pageNo} 页 · 本页 ${C.formatCount(items.length)} 条</span>
+      <button type="button" class="btn small" id="pbNext" ${hasNext ? "" : "disabled"}>下一页</button>
+    </div>` : "";
+
+    $("view").innerHTML = `<div class="stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">探测失败明细（STRM / 本地文件）</h2>
+            <p class="card-sub">直连 NovaEmby 0.17.75+ 管理接口按需查询，零额外扫库开销；接口不返回 STRM 文件内的真实目标地址</p>
+          </div>
+          <div class="row-actions" style="flex-wrap:wrap;align-items:center;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-2);cursor:pointer;">
+              <input type="checkbox" id="pbIncludePath"${f.includePath ? " checked" : ""}>
+              <span>CSV 含容器路径</span>
+            </label>
+            <a class="btn btn-primary small" id="pbExportBtn" href="${C.esc(exportHref)}" download>${C.icon("download", 14)}<span>导出 CSV</span></a>
+          </div>
+        </div>
+
+        <div class="toolbar-bar">
+          <div class="toolbar-group">
+            <div class="segmented" id="pbScopeSeg">
+              <button type="button" data-val="current" class="${f.scope === "current" ? "is-active" : ""}">当前失败</button>
+              <button type="button" data-val="history" class="${f.scope === "history" ? "is-active" : ""}">失败历史（${C.formatCount(f.historyDays)}天）</button>
+            </div>
+            <div class="segmented" id="pbKindSeg">
+              <button type="button" data-val="" class="${f.kind === "" ? "is-active" : ""}">全部来源</button>
+              <button type="button" data-val="strm" class="${f.kind === "strm" ? "is-active" : ""}">STRM</button>
+              <button type="button" data-val="file" class="${f.kind === "file" ? "is-active" : ""}">本地文件</button>
+            </div>
+            <select id="pbLibSel" aria-label="媒体库">${libOptions}</select>
+          </div>
+          <div class="toolbar-group">
+            <label class="search-box">
+              ${C.icon("search", 14)}
+              <input type="search" id="pbCatInput" value="${C.esc(f.category)}" placeholder="按失败分类筛选…">
+            </label>
+            <div class="row-actions" style="align-items:center;gap:6px;">
+              <span style="font-size:12px;color:var(--muted);white-space:nowrap;">历史保留</span>
+              <input type="number" id="pbDaysInput" min="1" max="365" value="${C.esc(String(f.historyDays))}" aria-label="失败历史保留天数" style="width:68px;padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--surface-2);color:var(--text-1);font-size:12.5px;">
+              <span style="font-size:12px;color:var(--muted);">天</span>
+              <button type="button" class="btn small" id="pbSaveDays">保存</button>
+            </div>
+          </div>
+        </div>
+
+        ${tableHTML}
+        ${pagerHTML}
+      </section>
+    </div>`;
+
+    bindCopyHandlers($("view"));
+    if (keepFocus && $("pbCatInput")) {
+      $("pbCatInput").focus();
+      if (selPos != null) $("pbCatInput").setSelectionRange(selPos, selPos);
+    }
+
+    const resetAndReload = () => {
+      f.after = "";
+      f.cursorStack = [];
+      renderProbeView();
+    };
+
+    $("pbScopeSeg").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => { f.scope = btn.dataset.val; resetAndReload(); });
+    });
+    $("pbKindSeg").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => { f.kind = btn.dataset.val; resetAndReload(); });
+    });
+    $("pbLibSel").addEventListener("change", (e) => { f.libraryId = e.target.value; resetAndReload(); });
+    $("pbIncludePath").addEventListener("change", (e) => {
+      f.includePath = e.target.checked;
+      const nextQS = new URLSearchParams({ scope: f.scope });
+      if (f.libraryId) nextQS.set("libraryId", f.libraryId);
+      if (f.kind) nextQS.set("kind", f.kind);
+      if (f.category) nextQS.set("category", f.category);
+      if (f.includePath) nextQS.set("includePath", "true");
+      $("pbExportBtn").href = new URL(`./api/probe-failures/export?${nextQS.toString()}`, document.baseURI).toString();
+    });
+
+    let catTimer = null;
+    $("pbCatInput").addEventListener("input", (e) => {
+      f.category = e.target.value.trim();
+      clearTimeout(catTimer);
+      catTimer = setTimeout(resetAndReload, 320);
+    });
+
+    $("pbSaveDays").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const days = parseInt($("pbDaysInput").value, 10);
+      if (!Number.isFinite(days) || days < 1 || days > 365) {
+        C.toast("历史保留天数需在 1 到 365 天之间");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        await C.api("./api/probe-failures/settings", { method: "POST", body: { probeHistoryDays: days } });
+        f.historyDays = days;
+        f.settingsLoaded = true;
+        C.toast(`已将探测失败历史保留天数更新为 ${days} 天`);
+        await renderProbeView();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    if ($("pbPrev")) {
+      $("pbPrev").addEventListener("click", () => {
+        if (!f.cursorStack.length) return;
+        f.after = f.cursorStack.pop() || "";
+        renderProbeView();
+      });
+    }
+    if ($("pbNext")) {
+      $("pbNext").addEventListener("click", () => {
+        if (!f.next) return;
+        f.cursorStack.push(f.after);
+        f.after = f.next;
+        renderProbeView();
+      });
+    }
   }
 
   // ───── 视图 4：连接与维护（内置可编辑插件设置 + 排除媒体库） ─────
