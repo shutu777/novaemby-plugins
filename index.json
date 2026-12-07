@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.1.1",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.1.1/novaforge-1.1.1.zip",
+          "sha256": "ac5afadfff1d1bc6a2ca39f24af76fdd551d7b3850fe904c63371c2265e4f0a2",
+          "size": 8771880,
+          "changelog": "## v1.1.1\n\n### 修复与优化：探测失败明细鉴权直连、暗色模式对比度与防竞态\n\n- **修复管理接口鉴权兼容性**：探测失败明细查询、CSV 导出与 `probeHistoryDays` 设置优先采用**同源管理员会话直连**（`/api/v1/admin/metadata/probe/*` + `X-Nova-CSRF`），自动回退插件后端代理；同时实现 CSV 直接流式下载（不受插件 32 MB 响应体限制），且未配置 `serverApiKey` 时也能直接巡检探测失败。\n- **修复暗色模式样式**：修正探测失败页「历史保留天数」输入框文字颜色变量（`--text-1` → `--text`），确保暗色主题下清晰可读。\n- **防筛选请求竞态**：为探测失败查询加入请求序号校验，快速切换当前/历史、STRM/本地文件或分类筛选时丢弃过期响应。\n- **完善细节**：顶部刷新按钮同步重置探测设置与媒体库缓存；后端 CSV 导出请求改用 `Accept: text/csv, */*`；更新插件 `README.md`。",
+          "releasedAt": 1796630964
+        },
+        {
           "version": "1.1.0",
           "protocol": 1,
           "minServerVersion": "0.17.73",
