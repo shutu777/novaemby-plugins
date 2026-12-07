@@ -427,12 +427,16 @@ func TestResolutionTieBreakerAndSafeSyncFailure(t *testing.T) {
 
 func TestFastScanMountedSTRMFiles(t *testing.T) {
 	root := t.TempDir()
+	// 同 TMDB 剧集分布在两个不同目录 + 深层 Season 1/4K 嵌套，均应归并检出重复
 	s1 := filepath.Join(root, "三体 (2023) {tmdb-108545}", "Season 1")
-	if err := os.MkdirAll(s1, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	s2 := filepath.Join(root, "三体 4K (2023) {tmdb-108545}", "Season 1", "4K")
+	for _, dir := range []string{s1, s2} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
 	}
 	f1 := filepath.Join(s1, "三体.S01E01.1080p.strm")
-	f2 := filepath.Join(s1, "三体.S01E01.2160p.strm")
+	f2 := filepath.Join(s2, "三体.S01E01.2160p.strm")
 	f3 := filepath.Join(s1, "三体.S01E02.2160p.strm")
 	for _, f := range []string{f1, f2, f3} {
 		if err := os.WriteFile(f, []byte("http://example.invalid/video"), 0o644); err != nil {
@@ -451,7 +455,7 @@ func TestFastScanMountedSTRMFiles(t *testing.T) {
 		t.Fatalf("dup groups = %d, want 1: %+v", len(groups), groups)
 	}
 	for _, list := range groups {
-		if len(list) != 2 || list[0].SeriesTMDB != "108545" || list[0].SeriesName != "三体" {
+		if len(list) != 2 || list[0].SeriesTMDB != "108545" {
 			t.Fatalf("unexpected fs duplicate group: %+v", list)
 		}
 	}

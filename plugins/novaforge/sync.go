@@ -498,7 +498,31 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		reportProgress(95)
 	}
 
-	// 4. 更新轻量快照（总览直接读取，零 46 万行 SQLite 膨胀）
+	// 4. 更新轻量快照（局部扫描时保留另一维度的分库计数，避免清零）
+	if prev, err := a.store.CacheStats(); err == nil && len(prev.Libraries) > 0 {
+		prevMap := map[string]LibraryCount{}
+		for _, pl := range prev.Libraries {
+			prevMap[pl.Name] = pl
+		}
+		for i := range libCounts {
+			old, ok := prevMap[libCounts[i].Name]
+			if !ok {
+				continue
+			}
+			if mode == "scrape" && libCounts[i].Episodes == 0 {
+				libCounts[i].Episodes = old.Episodes
+			}
+			if mode == "duplicate" {
+				if libCounts[i].Movies == 0 {
+					libCounts[i].Movies = old.Movies
+				}
+				if libCounts[i].Series == 0 {
+					libCounts[i].Series = old.Series
+				}
+			}
+			libCounts[i].Total = libCounts[i].Movies + libCounts[i].Series + libCounts[i].Episodes
+		}
+	}
 	_ = a.store.SaveSnapshot(counts, libCounts, a.clk.nowStamp())
 
 	durMs := time.Since(started).Milliseconds()
@@ -540,35 +564,41 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 }
 
 // resolveFSDuplicatesWithNova 仅针对文件系统检出的重复剧集，按剧反查 NovaEmby 真实 ItemId 与文件大小。
+// 支持同 TMDB 剧集分布在多个目录时合并反查所有候选 Series。
 func resolveFSDuplicatesWithNova(ctx context.Context, client *novaClient, fsGroups map[string][]fsMediaFile, createdAt string) []DuplicateMedia {
-	// 按剧集目录归并，每部有重复的剧只需查一次 NovaEmby
 	seriesMap := map[string]struct {
 		name   string
 		tmdbID string
+		dirs   map[string]struct{}
 		groups map[string][]fsMediaFile
 	}{}
 	for key, files := range fsGroups {
 		if len(files) < 2 {
 			continue
 		}
-		sDir := files[0].SeriesDir
-		entry := seriesMap[sDir]
+		sKey := files[0].SeriesKey
+		if sKey == "" {
+			sKey = "dir:" + files[0].SeriesDir
+		}
+		entry := seriesMap[sKey]
 		if entry.groups == nil {
 			entry.name = files[0].SeriesName
 			entry.tmdbID = files[0].SeriesTMDB
+			entry.dirs = map[string]struct{}{}
 			entry.groups = map[string][]fsMediaFile{}
 		}
+		for _, f := range files {
+			entry.dirs[filepath.Clean(f.SeriesDir)] = struct{}{}
+		}
 		entry.groups[key] = files
-		seriesMap[sDir] = entry
+		seriesMap[sKey] = entry
 	}
 
 	var out []DuplicateMedia
-	for sDir, info := range seriesMap {
+	for sKey, info := range seriesMap {
 		if ctx.Err() != nil {
 			break
 		}
-		// 1. 找对应的 Nova Series ID
-		var seriesID string
 		var candidates []hostMediaItem
 		if info.tmdbID != "" {
 			candidates, _ = client.FindSeriesByTMDB(ctx, info.tmdbID)
@@ -576,21 +606,36 @@ func resolveFSDuplicatesWithNova(ctx context.Context, client *novaClient, fsGrou
 		if len(candidates) == 0 && info.name != "" {
 			candidates, _ = client.FindSeriesByName(ctx, info.name)
 		}
-		normDir := filepath.Clean(sDir)
+
+		// 匹配所有命中的 Series（同一 TMDB 跨多目录时全部拉取）
+		var matchedSeriesIDs []string
 		for _, c := range candidates {
-			if filepath.Clean(c.Path) == normDir {
-				seriesID = c.ID
-				break
+			if c.ID == "" {
+				continue
+			}
+			cPath := filepath.Clean(c.Path)
+			if _, ok := info.dirs[cPath]; ok {
+				matchedSeriesIDs = append(matchedSeriesIDs, c.ID)
+				continue
+			}
+			for d := range info.dirs {
+				if cPath != "" && (strings.HasPrefix(d, cPath+string(filepath.Separator)) || strings.HasPrefix(cPath, d+string(filepath.Separator))) {
+					matchedSeriesIDs = append(matchedSeriesIDs, c.ID)
+					break
+				}
 			}
 		}
-		if seriesID == "" && len(candidates) == 1 {
-			seriesID = candidates[0].ID
+		if len(matchedSeriesIDs) == 0 && len(candidates) > 0 {
+			for _, c := range candidates {
+				if c.ID != "" {
+					matchedSeriesIDs = append(matchedSeriesIDs, c.ID)
+				}
+			}
 		}
 
-		// 2. 查该剧下的单集（含 MediaSources.Size），建立 Path -> hostMediaItem 映射
 		epByPath := map[string]hostMediaItem{}
-		if seriesID != "" {
-			if eps, err := client.SeriesEpisodesWithSize(ctx, seriesID); err == nil {
+		for _, sid := range matchedSeriesIDs {
+			if eps, err := client.SeriesEpisodesWithSize(ctx, sid); err == nil {
 				for _, ep := range eps {
 					if ep.Path != "" {
 						epByPath[filepath.Clean(ep.Path)] = ep
@@ -599,14 +644,18 @@ func resolveFSDuplicatesWithNova(ctx context.Context, client *novaClient, fsGrou
 			}
 		}
 
-		// 3. 组装最终 DuplicateMedia 记录（匹配到 Nova 条目则填充真实 ItemId、分辨率与精准大小）
+		primarySeriesID := ""
+		if len(matchedSeriesIDs) > 0 {
+			primarySeriesID = matchedSeriesIDs[0]
+		}
+
 		for key, files := range info.groups {
-			prefix := "series:" + sDir + ":"
+			prefix := "series:" + sKey + ":"
 			seasonEp := strings.TrimPrefix(key, prefix)
 			groupName := strings.TrimSpace(info.name + " " + seasonEp)
 			groupKey := key
-			if seriesID != "" {
-				groupKey = "series:" + seriesID + ":" + seasonEp
+			if primarySeriesID != "" {
+				groupKey = "series:" + primarySeriesID + ":" + seasonEp
 			}
 			matched := make([]DuplicateMedia, 0, len(files))
 			for _, f := range files {
@@ -630,7 +679,6 @@ func resolveFSDuplicatesWithNova(ctx context.Context, client *novaClient, fsGrou
 					})
 				}
 			}
-			// 仅保留在 NovaEmby 中实际存在 2+ 条的重复组，确保预览与删除 100% 精确
 			if len(matched) >= 2 {
 				out = append(out, matched...)
 			}

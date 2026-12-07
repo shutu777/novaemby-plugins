@@ -15,9 +15,9 @@ var (
 		".ts": true, ".m2ts": true, ".mov": true, ".wmv": true,
 		".flv": true, ".webm": true, ".rmvb": true, ".iso": true,
 	}
-	tmdbTagRe     = regexp.MustCompile(`(?i)[\{\[\(]tmdb[-=](\d+)[\}\]\)]`)
-	seasonDirRe   = regexp.MustCompile(`(?i)^Season\s+\d+$|^Specials$|^SPs?$`)
-	yearSuffixRe  = regexp.MustCompile(`\s*\(\d{4}\).*$`)
+	tmdbTagRe    = regexp.MustCompile(`(?i)[\{\[\(]tmdb[-=](\d+)[\}\]\)]`)
+	seasonDirRe  = regexp.MustCompile(`(?i)^Season\s+\d+$|^Specials$|^SPs?$`)
+	yearSuffixRe = regexp.MustCompile(`\s*\(\d{4}\).*$`)
 )
 
 // fsMediaFile 表示从容器挂载媒体目录高速扫描到的单个视频 / STRM 文件。
@@ -26,6 +26,7 @@ type fsMediaFile struct {
 	FileName    string
 	FileSize    int64
 	SeriesDir   string
+	SeriesKey   string // 优先 "tmdb:<id>"，无 TMDB 标签时回退 "dir:<seriesDir>"
 	SeriesName  string
 	SeriesTMDB  string
 	LibraryName string
@@ -67,26 +68,44 @@ func extractSeriesMeta(seriesDir string) (name, tmdbID string) {
 	return clean, tmdbID
 }
 
-// resolveSeriesDirForFile 根据单集路径推导所属剧集目录（跳过 Season N 目录层级）。
+// resolveSeriesDirForFile 根据单集路径向上追溯所属剧集目录：
+// 1. 优先命中包含 {tmdb-xxx} 的祖先目录（兼容 Season 1/4K/ 等多层嵌套）；
+// 2. 否则命中 Season N / Specials 的上一级目录；
+// 3. 最终回退到文件直接父目录。
 func resolveSeriesDirForFile(rootDir, filePath string) string {
-	parent := filepath.Dir(filePath)
-	if parent == rootDir {
-		return parent
+	cleanRoot := filepath.Clean(rootDir)
+	directParent := filepath.Dir(filePath)
+	if directParent == cleanRoot {
+		return directParent
 	}
-	if seasonDirRe.MatchString(filepath.Base(parent)) {
-		grand := filepath.Dir(parent)
-		if grand != "" && grand != "." && grand != "/" {
-			return grand
+
+	var seasonParent string
+	cur := directParent
+	for depth := 0; depth < 6 && cur != "" && cur != "/" && cur != "." && cur != cleanRoot; depth++ {
+		base := filepath.Base(cur)
+		if tmdbTagRe.MatchString(base) {
+			return cur
 		}
+		if seasonParent == "" && seasonDirRe.MatchString(base) {
+			p := filepath.Dir(cur)
+			if p != "" && p != "/" && p != "." && p != cleanRoot {
+				seasonParent = p
+			}
+		}
+		cur = filepath.Dir(cur)
 	}
-	return parent
+	if seasonParent != "" {
+		return seasonParent
+	}
+	return directParent
 }
 
-// scanLibraryEpisodesFS 直接并发遍历挂载目录里的 STRM / 视频文件，按「剧集目录 + 季 + 集」秒级检出重复组。
-// 返回：扫描到的文件总数、检出的重复文件分组（key -> []fsMediaFile）。
+// scanLibraryEpisodesFS 直接并发遍历挂载目录里的 STRM / 视频文件，秒级检出重复组：
+//   - 同库内相同 {tmdb-xxx} 的多个目录自动归并检测（防止同一部剧误放两个目录漏检）；
+//   - 支持软链视频/STRM 文件（仅跳过软链目录防循环）；
+//   - 支持多层子目录嵌套（如 Season 1/4K/）。
 func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string) (int, map[string][]fsMediaFile, error) {
 	scanned := 0
-	// 先按 seriesDir 分桶，减少跨目录误撞
 	bySeries := make(map[string][]fsMediaFile)
 
 	for _, root := range roots {
@@ -98,36 +117,45 @@ func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 				return ctx.Err()
 			}
 			if walkErr != nil {
-				return nil // 跳过单个不可读子目录
+				return nil
 			}
 			name := d.Name()
 			if d.IsDir() {
-				// 跳过隐藏目录、系统回收站和群晖索引目录
 				if p != root && (strings.HasPrefix(name, ".") || name == "@eaDir" || name == "#recycle") {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			// 跳过软链防循环
+			// 仅跳过指向目录的软链，允许指向 .strm / 视频文件的软链
 			if d.Type()&os.ModeSymlink != 0 {
-				return nil
+				if info, err := os.Stat(p); err != nil || info.IsDir() {
+					return nil
+				}
 			}
 			if !isVideoOrStrm(name) {
 				return nil
 			}
 			scanned++
 			sDir := resolveSeriesDirForFile(root, p)
+			sName, sTmdb := extractSeriesMeta(sDir)
+			sKey := "dir:" + sDir
+			if sTmdb != "" {
+				sKey = "tmdb:" + sTmdb
+			}
 			var sz int64
 			if strings.ToLower(filepath.Ext(name)) != ".strm" {
 				if info, err := d.Info(); err == nil {
 					sz = info.Size()
 				}
 			}
-			bySeries[sDir] = append(bySeries[sDir], fsMediaFile{
+			bySeries[sKey] = append(bySeries[sKey], fsMediaFile{
 				Path:        p,
 				FileName:    name,
 				FileSize:    sz,
 				SeriesDir:   sDir,
+				SeriesKey:   sKey,
+				SeriesName:  sName,
+				SeriesTMDB:  sTmdb,
 				LibraryName: libraryName,
 			})
 			return nil
@@ -138,25 +166,22 @@ func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 	}
 
 	dupGroups := make(map[string][]fsMediaFile)
-	for sDir, files := range bySeries {
+	for sKey, files := range bySeries {
 		if len(files) < 2 {
 			continue
 		}
-		sName, sTmdb := extractSeriesMeta(sDir)
 		epBuckets := make(map[string][]fsMediaFile)
-		for i := range files {
-			files[i].SeriesName = sName
-			files[i].SeriesTMDB = sTmdb
+		for _, f := range files {
 			fake := MediaItem{
 				Type:     "Episode",
-				SeriesID: sDir,
-				Path:     files[i].Path,
+				SeriesID: sKey,
+				Path:     f.Path,
 			}
 			key, skip := episodeDuplicateKey(fake)
 			if skip {
 				continue
 			}
-			epBuckets[key] = append(epBuckets[key], files[i])
+			epBuckets[key] = append(epBuckets[key], f)
 		}
 		for key, list := range epBuckets {
 			if len(list) >= 2 {

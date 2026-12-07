@@ -140,7 +140,7 @@ func (s *store) PruneStaleMediaCache(syncStamp string) error {
 	return err
 }
 
-// ClearAll 清空所有本地扫描结果与快照（不删日志）。
+// ClearAll 清空所有本地扫描结果与快照（不删日志），并压缩 SQLite 回收磁盘空间。
 func (s *store) ClearAll() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -152,7 +152,12 @@ func (s *store) ClearAll() error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.db.Exec(`VACUUM`)
+	return nil
 }
 
 // SaveSnapshot 保存宿主实时统计与各媒体库轻量计数快照（极小体积，避免存储 46 万行全量明细）。
