@@ -459,4 +459,27 @@ func TestFastScanMountedSTRMFiles(t *testing.T) {
 			t.Fatalf("unexpected fs duplicate group: %+v", list)
 		}
 	}
+
+	// 验证跨媒体库查重开关：同一 TMDB 分布在两个不同媒体库时，crossLibrary=true 检出，false 不检出
+	crossFiles := []fsMediaFile{
+		{Path: "/libA/三体 (2023) {tmdb-108545}/Season 1/S01E01.strm", SeriesKey: "tmdb:108545", SeriesTMDB: "108545", LibraryName: "国产剧"},
+		{Path: "/libB/三体 (2023) {tmdb-108545}/Season 1/S01E01.strm", SeriesKey: "tmdb:108545", SeriesTMDB: "108545", LibraryName: "4K剧集"},
+	}
+	if g := groupFSDuplicateEpisodes(crossFiles, false); len(g) != 0 {
+		t.Fatalf("expected 0 cross-lib groups when disabled, got %d", len(g))
+	}
+	if g := groupFSDuplicateEpisodes(crossFiles, true); len(g) != 1 {
+		t.Fatalf("expected 1 cross-lib group when enabled, got %d", len(g))
+	}
+
+	crossMovies := []MediaItem{
+		{ItemID: "m1", Name: "流浪地球2", Type: "Movie", LibraryName: "华语电影", ProviderIDs: map[string]string{"Tmdb": "842675"}},
+		{ItemID: "m2", Name: "流浪地球2", Type: "Movie", LibraryName: "4K电影", ProviderIDs: map[string]string{"Tmdb": "842675"}},
+	}
+	if d := detectDuplicateMovies(crossMovies, "2026-12-07 10:00:00", false); len(d) != 0 {
+		t.Fatalf("expected 0 cross-lib movies when disabled, got %d", len(d))
+	}
+	if d := detectDuplicateMovies(crossMovies, "2026-12-07 10:00:00", true); len(d) != 2 {
+		t.Fatalf("expected 2 cross-lib movie rows when enabled, got %d", len(d))
+	}
 }

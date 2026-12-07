@@ -49,6 +49,14 @@ func (a *application) deleteConcurrency() int {
 	return n
 }
 
+func (a *application) crossLibraryDedup() bool {
+	c := a.cfg()
+	if _, exists := c["crossLibraryDedup"]; !exists {
+		return true
+	}
+	return c.Bool("crossLibraryDedup")
+}
+
 func (a *application) novaClient() (*novaClient, error) {
 	c := a.cfg()
 	return newNovaClient(c.String("serverUrl"), c.String("serverApiKey"))

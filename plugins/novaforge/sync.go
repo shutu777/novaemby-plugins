@@ -346,13 +346,17 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		var dupsMu sync.Mutex
 		var dupScanned atomic.Int64
 		dupScanned.Add(int64(len(movieCache)))
+		crossLib := a.crossLibraryDedup()
 
-		movieDups := detectDuplicateMovies(movieCache, nowStamp)
+		movieDups := detectDuplicateMovies(movieCache, nowStamp, crossLib)
 		allDups = append(allDups, movieDups...)
 		movieCache = nil
 
 		// 3b. 剧集单集：优先直扫挂载目录（极速！），目录不可读时自动回退 API
 		var fsUsedAtomic atomic.Bool
+		var allFSFiles []fsMediaFile
+		var fsFilesMu sync.Mutex
+
 		err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, func(vf VirtualFolder) error {
 			if strings.EqualFold(vf.CollectionType, "movies") {
 				return nil
@@ -373,33 +377,25 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 				a.syncMgr.state.Engine = "fs+api"
 				a.syncMgr.mu.Unlock()
 
-				scanned, fsGroups, err := scanLibraryEpisodesFS(ctx, readableRoots, libName)
+				files, err := walkLibraryEpisodesFS(ctx, readableRoots, libName)
 				if err != nil {
 					return err
 				}
-				dupScanned.Add(int64(scanned))
-				updateProcessed(int64(scanned), libName+" (本地直扫)")
+				dupScanned.Add(int64(len(files)))
+				updateProcessed(int64(len(files)), libName+" (本地直扫)")
 
 				if libName != "" {
 					libCountMu.Lock()
 					if lc := libCountMap[libName]; lc != nil {
-						lc.Episodes += int64(scanned)
-						lc.Total += int64(scanned)
+						lc.Episodes += int64(len(files))
+						lc.Total += int64(len(files))
 					}
 					libCountMu.Unlock()
 				}
-
-				if len(fsGroups) > 0 {
-					a.syncMgr.mu.Lock()
-					a.syncMgr.state.Phase = "resolve"
-					a.syncMgr.state.CurrentLibrary = libName + "（反查重复条目 ID 与体积）"
-					a.syncMgr.mu.Unlock()
-					resolved := resolveFSDuplicatesWithNova(ctx, client, fsGroups, nowStamp)
-					if len(resolved) > 0 {
-						dupsMu.Lock()
-						allDups = append(allDups, resolved...)
-						dupsMu.Unlock()
-					}
+				if len(files) > 0 {
+					fsFilesMu.Lock()
+					allFSFiles = append(allFSFiles, files...)
+					fsFilesMu.Unlock()
 				}
 				return nil
 			}
@@ -450,6 +446,22 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 			return finishErr(fmt.Errorf("重复媒体直扫失败: %w", err))
 		}
 		usedFS = fsUsedAtomic.Load()
+
+		// 汇总所有本地直扫到的剧集文件，按 crossLibraryDedup 开关执行同库或跨库查重并按需反查 Nova
+		if len(allFSFiles) > 0 {
+			fsGroups := groupFSDuplicateEpisodes(allFSFiles, crossLib)
+			allFSFiles = nil
+			if len(fsGroups) > 0 {
+				a.syncMgr.mu.Lock()
+				a.syncMgr.state.Phase = "resolve"
+				a.syncMgr.state.CurrentLibrary = fmt.Sprintf("反查 %d 组重复剧集 ID 与体积", len(fsGroups))
+				a.syncMgr.mu.Unlock()
+				resolved := resolveFSDuplicatesWithNova(ctx, client, fsGroups, nowStamp)
+				if len(resolved) > 0 {
+					allDups = append(allDups, resolved...)
+				}
+			}
+		}
 		reportProgress(82)
 
 		// 3c. 为尚未获取到精确文件大小的重复项按需补查 MediaSources[0].Size

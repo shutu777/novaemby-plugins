@@ -133,8 +133,9 @@ func episodeDuplicateKey(item MediaItem) (string, bool) {
 	return fmt.Sprintf("series:%s:S%dE%d", item.SeriesID, seasonNum, epNum), false
 }
 
-// detectDuplicateMovies 对电影按「TMDB ID + 媒体库」分组，返回重复条目。
-func detectDuplicateMovies(movies []MediaItem, createdAt string) []DuplicateMedia {
+// detectDuplicateMovies 对电影按 TMDB ID 分组，返回重复条目。
+// crossLibrary 为 true 时跨所有媒体库归并；为 false 时按「TMDB ID + 媒体库」同库分组。
+func detectDuplicateMovies(movies []MediaItem, createdAt string, crossLibrary bool) []DuplicateMedia {
 	groups := make(map[string][]MediaItem)
 	for _, item := range movies {
 		if item.Type != "Movie" {
@@ -145,7 +146,7 @@ func detectDuplicateMovies(movies []MediaItem, createdAt string) []DuplicateMedi
 			continue
 		}
 		key := "tmdb:movie:" + tmdbID
-		if item.LibraryName != "" {
+		if !crossLibrary && item.LibraryName != "" {
 			key += ":lib:" + item.LibraryName
 		}
 		groups[key] = append(groups[key], item)
@@ -249,7 +250,7 @@ func DetectDuplicateMedia(items []MediaItem, createdAt string) []DuplicateMedia 
 		}
 	}
 
-	out := detectDuplicateMovies(movies, createdAt)
+	out := detectDuplicateMovies(movies, createdAt, false)
 	for sid, eps := range bySeries {
 		out = append(out, detectDuplicateSeriesEpisodes(eps, seriesNames[sid], createdAt)...)
 	}

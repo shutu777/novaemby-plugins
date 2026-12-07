@@ -423,7 +423,7 @@ func (s *store) AnalyzeDuplicateMediaFromCache(nowStamp string) (AnalysisResult,
 		totalScanned++
 	}
 	mRows.Close()
-	allDuplicates = append(allDuplicates, detectDuplicateMovies(movies, nowStamp)...)
+	allDuplicates = append(allDuplicates, detectDuplicateMovies(movies, nowStamp, true)...)
 	movies = nil
 
 	// 2. 剧集名称映射（仅 SeriesID -> Name）

@@ -100,14 +100,9 @@ func resolveSeriesDirForFile(rootDir, filePath string) string {
 	return directParent
 }
 
-// scanLibraryEpisodesFS 直接并发遍历挂载目录里的 STRM / 视频文件，秒级检出重复组：
-//   - 同库内相同 {tmdb-xxx} 的多个目录自动归并检测（防止同一部剧误放两个目录漏检）；
-//   - 支持软链视频/STRM 文件（仅跳过软链目录防循环）；
-//   - 支持多层子目录嵌套（如 Season 1/4K/）。
-func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string) (int, map[string][]fsMediaFile, error) {
-	scanned := 0
-	bySeries := make(map[string][]fsMediaFile)
-
+// walkLibraryEpisodesFS 遍历单个媒体库挂载目录下的 STRM / 视频文件并返回原始文件列表。
+func walkLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string) ([]fsMediaFile, error) {
+	var files []fsMediaFile
 	for _, root := range roots {
 		if !isReadableDir(root) {
 			continue
@@ -135,7 +130,6 @@ func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 			if !isVideoOrStrm(name) {
 				return nil
 			}
-			scanned++
 			sDir := resolveSeriesDirForFile(root, p)
 			sName, sTmdb := extractSeriesMeta(sDir)
 			sKey := "dir:" + sDir
@@ -148,7 +142,7 @@ func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 					sz = info.Size()
 				}
 			}
-			bySeries[sKey] = append(bySeries[sKey], fsMediaFile{
+			files = append(files, fsMediaFile{
 				Path:        p,
 				FileName:    name,
 				FileSize:    sz,
@@ -161,20 +155,33 @@ func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 			return nil
 		})
 		if err != nil {
-			return scanned, nil, err
+			return files, err
 		}
 	}
+	return files, nil
+}
 
+// groupFSDuplicateEpisodes 将遍历得到的视频 / STRM 文件按「剧集键 + 季 + 集」分组并筛出重复组。
+// crossLibrary 为 true 时相同 {tmdb-xxx} 跨媒体库合并归桶；为 false 时按库隔离。
+func groupFSDuplicateEpisodes(files []fsMediaFile, crossLibrary bool) map[string][]fsMediaFile {
+	bySeries := make(map[string][]fsMediaFile)
+	for _, f := range files {
+		bucketKey := f.SeriesKey
+		if !crossLibrary && f.LibraryName != "" {
+			bucketKey = f.LibraryName + "|" + bucketKey
+		}
+		bySeries[bucketKey] = append(bySeries[bucketKey], f)
+	}
 	dupGroups := make(map[string][]fsMediaFile)
-	for sKey, files := range bySeries {
-		if len(files) < 2 {
+	for bKey, list := range bySeries {
+		if len(list) < 2 {
 			continue
 		}
 		epBuckets := make(map[string][]fsMediaFile)
-		for _, f := range files {
+		for _, f := range list {
 			fake := MediaItem{
 				Type:     "Episode",
-				SeriesID: sKey,
+				SeriesID: bKey,
 				Path:     f.Path,
 			}
 			key, skip := episodeDuplicateKey(fake)
@@ -183,11 +190,20 @@ func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 			}
 			epBuckets[key] = append(epBuckets[key], f)
 		}
-		for key, list := range epBuckets {
-			if len(list) >= 2 {
-				dupGroups[key] = list
+		for key, grp := range epBuckets {
+			if len(grp) >= 2 {
+				dupGroups[key] = grp
 			}
 		}
 	}
-	return scanned, dupGroups, nil
+	return dupGroups
+}
+
+// scanLibraryEpisodesFS 单库便捷包装（兼容测试与同库扫描）。
+func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string) (int, map[string][]fsMediaFile, error) {
+	files, err := walkLibraryEpisodesFS(ctx, roots, libraryName)
+	if err != nil {
+		return len(files), nil, err
+	}
+	return len(files), groupFSDuplicateEpisodes(files, false), nil
 }

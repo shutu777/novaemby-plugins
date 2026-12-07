@@ -778,9 +778,10 @@
         const pct = C.num(it.fileSize) > 0 ? Math.max(8, Math.round((C.num(it.fileSize) / maxSz) * 100)) : (keep ? 100 : 40);
         const res = C.resLabel(it.width, it.height);
         return `<div class="ver-row ${keep ? "is-keep" : ""}">
-          <div style="display:flex;align-items:center;gap:5px;">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
             <span class="chip ${keep ? "tone-emerald" : "tone-rose"}">${keep ? "推荐保留" : "冗余版本"}</span>
             ${res ? `<span class="chip tone-accent">${C.esc(res)}</span>` : ""}
+            ${it.libraryName ? `<span class="chip">${C.esc(it.libraryName)}</span>` : ""}
           </div>
           <div class="ver-info">
             <div class="ver-name" data-copy="${C.esc(it.name)}" title="点击复制名称">${C.esc(it.name)}</div>
@@ -1049,6 +1050,7 @@
             <div class="kv-row"><span class="kv-k">宿主回环地址</span><span class="kv-v"><code>${C.esc(cfg.serverUrl || "自动探测 8096/8098")}</code></span></div>
             <div class="kv-row"><span class="kv-k">管理员 API 密钥</span><span class="kv-v"><span class="chip ${cfg.apiKeyConfigured ? "tone-emerald" : "tone-rose"}">${cfg.apiKeyConfigured ? "已安全配置（不回显）" : "未配置"}</span></span></div>
             <div class="kv-row"><span class="kv-k">默认重复判定模式</span><span class="kv-v">${cfg.defaultVersionMode === "dual" ? "双版本库（3+ 重复）" : "单版本库（2+ 重复）"}</span></div>
+            <div class="kv-row"><span class="kv-k">跨媒体库查重检测</span><span class="kv-v"><span class="chip ${cfg.crossLibraryDedup !== false ? "tone-emerald" : ""}">${cfg.crossLibraryDedup !== false ? "已开启（全局 TMDB 跨库）" : "已关闭（仅同库查重）"}</span></span></div>
             <div class="kv-row"><span class="kv-k">扫库完成自动巡检</span><span class="kv-v">${cfg.autoAnalyzeOnScan ? "已开启" : "已关闭"}</span></div>
             <div class="kv-row"><span class="kv-k">批量删除并发限制</span><span class="kv-v tabular">${C.formatCount(cfg.deleteConcurrency || 3)} 并发</span></div>
           </div>

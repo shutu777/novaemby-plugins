@@ -167,6 +167,7 @@ func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
 			"apiKeyConfigured":   strings.TrimSpace(cfg.String("serverApiKey")) != "",
 			"serverUrl":          serverURL,
 			"defaultVersionMode": defaultMode,
+			"crossLibraryDedup":  a.crossLibraryDedup(),
 			"autoAnalyzeOnScan":  cfg.Bool("autoAnalyzeOnScan"),
 			"deleteConcurrency":  concurrency,
 		},
