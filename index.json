@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.1.1",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.1.1/novaforge-1.1.1.zip",
+          "sha256": "13cd565fc646b4d9274fc279d78c43f9a11b775b1951e9644d87263062942687",
+          "size": 8706779,
+          "changelog": "## 1.1.1\n\n- 修复挂载 STRM 直扫时同一 `{tmdb-xxx}` 剧集分布在多个目录（或 `Season N/4K/` 深层嵌套目录）可能漏检重复的问题，按 TMDB ID 合并归桶并反查全部候选剧集。\n- 修复软链 `.strm`/视频文件被跳过的问题（改为仅跳过软链目录防循环）。\n- 修复单独运行「刮削异常直扫」或「重复媒体直扫」时媒体库健康矩阵覆盖另一维度计数的问题。\n- 清空本地缓存时自动执行 `VACUUM` 与 WAL 截断，立即回收旧版全量缓存占用的磁盘空间。",
+          "releasedAt": 1796612598
+        },
+        {
           "version": "1.1.0",
           "protocol": 1,
           "minServerVersion": "0.17.73",
