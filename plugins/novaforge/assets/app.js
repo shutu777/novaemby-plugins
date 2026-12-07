@@ -1273,7 +1273,7 @@
             <button type="button" class="btn small" id="btnTestConn">${C.icon("shield", 14)}<span>测试回环连接</span></button>
           </div>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-k">宿主回环地址</span><span class="kv-v"><code>${C.esc(cfg.serverUrl || "自动探测 8096/8098")}</code></span></div>
+            <div class="kv-row"><span class="kv-k">宿主回环地址</span><span class="kv-v"><code>${C.esc(cfg.serverUrl || "http://127.0.0.1:8098")}</code></span></div>
             <div class="kv-row"><span class="kv-k">管理员 API 密钥</span><span class="kv-v"><span class="chip ${cfg.apiKeyConfigured ? "tone-emerald" : "tone-rose"}">${cfg.apiKeyConfigured ? "已安全配置（不回显）" : "未配置"}</span></span></div>
           </div>
           ${connBanner}

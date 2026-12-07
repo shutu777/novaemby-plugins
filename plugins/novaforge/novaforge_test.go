@@ -20,10 +20,10 @@ func TestValidateLoopbackServerURL_SSRFProtection(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"", defaultServerURL},
-		{"  ", defaultServerURL},
-		{"http://127.0.0.1:8096", "http://127.0.0.1:8096"},
-		{"http://127.0.0.1:8096/", "http://127.0.0.1:8096"},
+		{"", "http://127.0.0.1:8098"},
+		{"  ", "http://127.0.0.1:8098"},
+		{"http://127.0.0.1:8098", "http://127.0.0.1:8098"},
+		{"http://127.0.0.1:8098/", "http://127.0.0.1:8098"},
 		{"http://localhost:8098", "http://localhost:8098"},
 		{"https://[::1]:8443", "https://[::1]:8443"},
 	}

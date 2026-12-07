@@ -11,13 +11,11 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
-	defaultServerURL    = "http://127.0.0.1:8096"
-	fallbackServerURL   = "http://127.0.0.1:8098"
+	defaultServerURL    = "http://127.0.0.1:8098"
 	defaultPageSize     = 2000
 	enrichBatchSize     = 50
 	maxResponseBodySize = 32 << 20 // 32 MiB 防内存放大
@@ -36,7 +34,7 @@ func validateItemID(id string) error {
 }
 
 // validateLoopbackServerURL 严格校验宿主地址，仅允许本机回环地址，防止 SSRF 与管理员 API Key 外泄。
-// 允许留空（回退到 http://127.0.0.1:8096）。
+// 允许留空（默认 http://127.0.0.1:8098）。
 func validateLoopbackServerURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -84,11 +82,9 @@ func isLoopbackHost(host string) bool {
 //   - API Key 仅通过 X-Emby-Token 请求头传递，绝不出现在 URL 查询参数、错误消息或日志中；
 //   - 解析 JSON 前先检查状态码与 Content-Type，正确处理宿主鉴权错误返回的纯文本（文档 5.1 节）。
 type novaClient struct {
-	mu           sync.RWMutex
-	baseURL      string
-	autoFallback bool
-	apiKey       string
-	http         *http.Client
+	baseURL string
+	apiKey  string
+	http    *http.Client
 }
 
 func newNovaClient(serverURL, apiKey string) (*novaClient, error) {
@@ -101,9 +97,8 @@ func newNovaClient(serverURL, apiKey string) (*novaClient, error) {
 		return nil, errors.New("未配置宿主管理员 API 密钥，请在 NovaEmby 插件设置中填写 serverApiKey")
 	}
 	return &novaClient{
-		baseURL:      base,
-		autoFallback: strings.TrimSpace(serverURL) == "",
-		apiKey:       key,
+		baseURL: base,
+		apiKey:  key,
 		http: &http.Client{
 			Timeout: httpRequestTimeout,
 			Transport: &http.Transport{
@@ -148,24 +143,7 @@ func (c *novaClient) do(ctx context.Context, method, reqPath string) ([]byte, in
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c.mu.RLock()
-	base := c.baseURL
-	c.mu.RUnlock()
-
-	body, status, ct, err := c.doOnce(ctx, base, method, reqPath)
-	if err != nil && c.autoFallback && base == defaultServerURL && isConnRefused(err) {
-		if body2, status2, ct2, err2 := c.doOnce(ctx, fallbackServerURL, method, reqPath); err2 == nil {
-			c.mu.Lock()
-			c.baseURL = fallbackServerURL
-			c.mu.Unlock()
-			return body2, status2, ct2, nil
-		}
-	}
-	return body, status, ct, err
-}
-
-func isConnRefused(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "connection refused")
+	return c.doOnce(ctx, c.baseURL, method, reqPath)
 }
 
 func (c *novaClient) doOnce(ctx context.Context, base, method, reqPath string) ([]byte, int, string, error) {
