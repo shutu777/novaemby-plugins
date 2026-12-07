@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.9",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.0.9/novaforge-1.0.9.zip",
+          "sha256": "5ddb07bf278a162b17788d687949a8e4f1e045d95ed1592ea1a620f4753fd564",
+          "size": 8735730,
+          "changelog": "## 1.0.9\n\n- 将默认宿主回环地址调整为 `http://127.0.0.1:8098`，移除 `8096` 默认值及 `8096 → 8098` 自动回退探测逻辑，避免同机 8096 端口运行原版 Emby / Jellyfin 时误连导致返回 401 鉴权失败。",
+          "releasedAt": 1796619634
+        },
+        {
           "version": "1.0.8",
           "protocol": 1,
           "minServerVersion": "0.17.73",
