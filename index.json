@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.10",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.0.10/novaforge-1.0.10.zip",
+          "sha256": "9b734e7fa5eee2fa4ef701a08bc1cbc9bf5db8a77aaebfebe8fdb4eb68478a64",
+          "size": 8740698,
+          "changelog": "## 1.0.10\n\n- **新增「刮削异常排除媒体库」**：「连接与维护 → 巡检与查重设置」新增独立的刮削异常排除媒体库选择区（支持点击切换、一键排除虚拟库、清空排除与展示已失效库名），被排除的媒体库不参与刮削异常（缺失封面 / 外部 ID）直扫，且与「查重排除媒体库」完全解耦互不影响。\n- 全量巡检（`all`）支持按两个排除列表独立执行：对仅被刮削排除而未被查重排除的电影库自动补扫电影用于查重，并在更新分库轻量快照时保留未扫描维度的既有计数。\n- 「刮削异常审计」与「重复媒体版本治理」页面副标题新增当前已排除媒体库数量与名称提示；设置保存接口兼容省略排除字段的局部更新请求。",
+          "releasedAt": 1796626520
+        },
+        {
           "version": "1.0.9",
           "protocol": 1,
           "minServerVersion": "0.17.73",
