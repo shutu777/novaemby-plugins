@@ -5,10 +5,24 @@
     {
       "id": "novaforge",
       "name": "NovaForge",
-      "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测（缺失封面、缺失 TMDB/IMDB 外部 ID）、单条与批量自动补封面、重复媒体检测（电影同库 TMDB 去重、剧集同剧同季同集及多集合并精准识别，支持单/双版本库模式）与智能保留最大版本的预览清理；基于宿主回环接口与本地 SQLite 缓存运行，全路由管理员鉴权与防 SSRF/CSRF 加固。",
+      "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测（缺失封面、缺失 TMDB/IMDB 外部 ID）、单条与批量自动补封面、重复媒体检测（电影同库/跨库 TMDB 去重、剧集同剧同季同集及多集合并精准识别，支持单/双版本库模式）与智能保留最大版本的预览清理、以及 0.17.75+ 探测失败明细巡检（支持 STRM/本地文件筛选、当前/历史切换、CSV 导出与历史保留天数设置）；基于宿主回环接口与本地 SQLite 缓存运行，全路由管理员鉴权与防 SSRF/CSRF 加固。",
       "author": "殊途",
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
+        {
+          "version": "1.1.0",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.1.0/novaforge-1.1.0.zip",
+          "sha256": "4d53322c0dca833325433957db55e691568d1276a23c99f5589f32545903e9a3",
+          "size": 8768416,
+          "changelog": "## v1.1.0\n\n### 新增：探测失败明细巡检（适配 NovaEmby 0.17.75+）\n\n- **新增「探测失败」巡检页（`/novaforge/probe`）**：按需直连 NovaEmby `0.17.75+` 管理员接口 `GET /api/v1/admin/metadata/probe/failures`，零额外扫库与同步耗时，即可快速排查失效 STRM 与损坏的本地媒体文件。\n- **多维筛选与游标分页**：支持「当前失败 / 失败历史」切换、「全部 / STRM / 本地文件」来源筛选、按媒体库与失败分类筛选，并原样透传宿主 `next` / `after` 游标翻页。\n- **一键导出 CSV**：支持透传当前筛选条件导出全量失败 CSV（默认不含容器路径，勾选后显式传递 `includePath=true`；遵循宿主安全规范，绝不返回 STRM 文件内的真实目标地址）。\n- **历史保留天数在线配置**：支持通过 `GET`/`PUT /api/v1/admin/metadata/settings` 读取与部分修改 `probeHistoryDays`（1–365 天，默认 7 天）并写入宿主活动日志审计。\n- **低版本宿主优雅降级**：保持 `minServerVersion: \"0.17.73\"` 不变；在 `0.17.73 ~ 0.17.74` 宿主上自动检测 `404/501` 并展示清晰升级提示，不影响已有「刮削异常」与「重复媒体」功能。",
+          "releasedAt": 1796630681
+        },
         {
           "version": "1.0.10",
           "protocol": 1,
