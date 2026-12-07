@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/jenley/novaemby-plugins/sdk"
@@ -41,20 +42,61 @@ func (a *application) setConfig(c sdk.Config) {
 	a.mu.Unlock()
 }
 
-func (a *application) deleteConcurrency() int {
-	n := int(a.cfg().Int("deleteConcurrency"))
-	if n < 1 || n > 5 {
-		return 1
+func (a *application) effectivePrefs() PluginPrefs {
+	c := a.cfg()
+	mode := c.String("defaultVersionMode")
+	if mode != "dual" {
+		mode = "single"
 	}
-	return n
+	cross := true
+	if _, exists := c["crossLibraryDedup"]; exists {
+		cross = c.Bool("crossLibraryDedup")
+	}
+	conc := int(c.Int("deleteConcurrency"))
+	if conc < 1 || conc > 5 {
+		conc = 1
+	}
+	def := PluginPrefs{
+		DefaultVersionMode: mode,
+		CrossLibraryDedup:  cross,
+		AutoAnalyzeOnScan:  c.Bool("autoAnalyzeOnScan"),
+		DeleteConcurrency:  conc,
+		ExcludedLibraries:  []string{},
+	}
+	if a.store != nil {
+		if saved, ok, err := a.store.LoadPrefs(); err == nil && ok {
+			if saved.DefaultVersionMode == "single" || saved.DefaultVersionMode == "dual" {
+				def.DefaultVersionMode = saved.DefaultVersionMode
+			}
+			def.CrossLibraryDedup = saved.CrossLibraryDedup
+			def.AutoAnalyzeOnScan = saved.AutoAnalyzeOnScan
+			if saved.DeleteConcurrency >= 1 && saved.DeleteConcurrency <= 5 {
+				def.DeleteConcurrency = saved.DeleteConcurrency
+			}
+			if saved.ExcludedLibraries != nil {
+				def.ExcludedLibraries = saved.ExcludedLibraries
+			}
+		}
+	}
+	return def
+}
+
+func (a *application) deleteConcurrency() int {
+	return a.effectivePrefs().DeleteConcurrency
 }
 
 func (a *application) crossLibraryDedup() bool {
-	c := a.cfg()
-	if _, exists := c["crossLibraryDedup"]; !exists {
-		return true
+	return a.effectivePrefs().CrossLibraryDedup
+}
+
+func (a *application) excludedLibrariesSet() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range a.effectivePrefs().ExcludedLibraries {
+		if n := strings.TrimSpace(name); n != "" {
+			out[n] = true
+		}
 	}
-	return c.Bool("crossLibraryDedup")
+	return out
 }
 
 func (a *application) novaClient() (*novaClient, error) {

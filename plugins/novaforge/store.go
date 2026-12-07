@@ -112,6 +112,12 @@ func (s *store) migrate() error {
 			updated_at TEXT NOT NULL DEFAULT ''
 		)`,
 
+		`CREATE TABLE IF NOT EXISTS plugin_prefs (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			prefs_json TEXT NOT NULL DEFAULT '{}',
+			updated_at TEXT NOT NULL DEFAULT ''
+		)`,
+
 		`CREATE TABLE IF NOT EXISTS scan_logs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			module TEXT NOT NULL,
@@ -158,6 +164,42 @@ func (s *store) ClearAll() error {
 	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_, _ = s.db.Exec(`VACUUM`)
 	return nil
+}
+
+// LoadPrefs 读取本地保存的偏好设置；未保存过时返回 found=false。
+func (s *store) LoadPrefs() (PluginPrefs, bool, error) {
+	var raw string
+	err := s.db.QueryRow(`SELECT prefs_json FROM plugin_prefs WHERE id = 1`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return PluginPrefs{}, false, nil
+	}
+	if err != nil {
+		return PluginPrefs{}, false, err
+	}
+	var p PluginPrefs
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return PluginPrefs{}, false, err
+	}
+	if p.ExcludedLibraries == nil {
+		p.ExcludedLibraries = []string{}
+	}
+	return p, true, nil
+}
+
+// SavePrefs 保存页面可编辑的偏好设置到本地 SQLite。
+func (s *store) SavePrefs(p PluginPrefs, updatedAt string) error {
+	if p.ExcludedLibraries == nil {
+		p.ExcludedLibraries = []string{}
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO plugin_prefs (id, prefs_json, updated_at)
+		VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET prefs_json=excluded.prefs_json, updated_at=excluded.updated_at`,
+		string(b), updatedAt)
+	return err
 }
 
 // SaveSnapshot 保存宿主实时统计与各媒体库轻量计数快照（极小体积，避免存储 46 万行全量明细）。

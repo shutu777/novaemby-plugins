@@ -161,6 +161,23 @@ func (c ItemCounts) TotalMedia() int64 {
 	return c.MovieCount + c.SeriesCount + c.EpisodeCount
 }
 
+// PluginPrefs 持久化在插件本地 SQLite 中的可编辑偏好设置（可在「连接与维护」页面直接修改）。
+type PluginPrefs struct {
+	DefaultVersionMode string   `json:"defaultVersionMode"` // single / dual
+	CrossLibraryDedup  bool     `json:"crossLibraryDedup"`
+	AutoAnalyzeOnScan  bool     `json:"autoAnalyzeOnScan"`
+	DeleteConcurrency  int      `json:"deleteConcurrency"`
+	ExcludedLibraries  []string `json:"excludedLibraries"`
+}
+
+// LibraryInfo 返回给前端的媒体库基础信息（不包含物理路径）。
+type LibraryInfo struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	CollectionType string `json:"collectionType"`
+	IsVirtual      bool   `json:"isVirtual"`
+}
+
 // clock 封装宿主时区与时间格式化。
 type clock struct {
 	zone *time.Location

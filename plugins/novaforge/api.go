@@ -83,6 +83,8 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"POST /novaforge/api/sync":                             a.ready(a.startSyncAPI),
 		"POST /novaforge/api/sync/cancel":                      a.ready(a.cancelSyncAPI),
 		"POST /novaforge/api/test-connection":                  a.ready(a.testConnectionAPI),
+		"GET /novaforge/api/libraries":                         a.ready(a.librariesAPI),
+		"POST /novaforge/api/settings":                         a.ready(a.saveSettingsAPI),
 		"POST /novaforge/api/analyze/scrape-anomaly":           a.ready(a.analyzeScrapeAPI),
 		"GET /novaforge/api/scrape-anomalies":                  a.ready(a.listScrapeAnomaliesAPI),
 		"GET /novaforge/api/scrape-anomalies/missing-posters":  a.ready(a.missingPostersAPI),
@@ -148,15 +150,7 @@ func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
 			serverURL = v
 		}
 	}
-	defaultMode := cfg.String("defaultVersionMode")
-	if defaultMode != "dual" {
-		defaultMode = "single"
-	}
-	concurrency := int(cfg.Int("deleteConcurrency"))
-	if concurrency < 1 || concurrency > 5 {
-		concurrency = 3
-	}
-
+	prefs := a.effectivePrefs()
 	// 安全：绝不返回 serverApiKey 原文或片段，仅返回是否已配置布尔值
 	return sdk.JSON(http.StatusOK, map[string]any{
 		"version":  a.version,
@@ -166,10 +160,11 @@ func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
 		"config": map[string]any{
 			"apiKeyConfigured":   strings.TrimSpace(cfg.String("serverApiKey")) != "",
 			"serverUrl":          serverURL,
-			"defaultVersionMode": defaultMode,
-			"crossLibraryDedup":  a.crossLibraryDedup(),
-			"autoAnalyzeOnScan":  cfg.Bool("autoAnalyzeOnScan"),
-			"deleteConcurrency":  concurrency,
+			"defaultVersionMode": prefs.DefaultVersionMode,
+			"crossLibraryDedup":  prefs.CrossLibraryDedup,
+			"autoAnalyzeOnScan":  prefs.AutoAnalyzeOnScan,
+			"deleteConcurrency":  prefs.DeleteConcurrency,
+			"excludedLibraries":  prefs.ExcludedLibraries,
 		},
 		"cache":          cacheStats,
 		"scrapeSummary":  anomalySum,
@@ -248,6 +243,79 @@ func (a *application) testConnectionAPI(_ *sdk.Host, r *sdk.Request) *sdk.Respon
 			"episodes": counts.EpisodeCount,
 			"total":    counts.TotalMedia(),
 		},
+	})
+}
+
+// librariesAPI 返回媒体库列表（不含物理路径），用于「连接与维护」页勾选排除媒体库。
+func (a *application) librariesAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	out := make([]LibraryInfo, 0)
+	if client, err := a.novaClient(); err == nil {
+		ctx, cancel := context.WithTimeout(r.Context, 10*time.Second)
+		defer cancel()
+		if folders, err := client.VirtualFolders(ctx); err == nil {
+			for _, vf := range folders {
+				name := strings.TrimSpace(vf.Name)
+				if name == "" {
+					continue
+				}
+				out = append(out, LibraryInfo{
+					ID:             vf.EffectiveID(),
+					Name:           name,
+					CollectionType: vf.CollectionType,
+					IsVirtual:      len(vf.Locations) == 0,
+				})
+			}
+			return sdk.JSON(http.StatusOK, map[string]any{"libraries": out})
+		}
+	}
+	if st, err := a.store.CacheStats(); err == nil {
+		for _, l := range st.Libraries {
+			out = append(out, LibraryInfo{Name: l.Name})
+		}
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{"libraries": out})
+}
+
+// saveSettingsAPI 在「连接与维护」页面直接保存插件巡检与查重设置（本地 SQLite 持久化）。
+func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req PluginPrefs
+	if err := json.Unmarshal(r.Body, &req); err != nil {
+		return fail(http.StatusBadRequest, "设置参数格式不正确")
+	}
+	if req.DefaultVersionMode != "single" && req.DefaultVersionMode != "dual" {
+		return fail(http.StatusBadRequest, "默认重复判定模式仅支持 single 或 dual")
+	}
+	if req.DeleteConcurrency < 1 || req.DeleteConcurrency > 5 {
+		return fail(http.StatusBadRequest, "批量清理并发数必须在 1 到 5 之间")
+	}
+	if len(req.ExcludedLibraries) > 200 {
+		return fail(http.StatusBadRequest, "排除媒体库数量超出上限")
+	}
+	seen := map[string]struct{}{}
+	cleanLibs := make([]string, 0, len(req.ExcludedLibraries))
+	for _, raw := range req.ExcludedLibraries {
+		name := strings.TrimSpace(raw)
+		if name == "" || len(name) > 120 {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		cleanLibs = append(cleanLibs, name)
+	}
+	req.ExcludedLibraries = cleanLibs
+
+	if err := a.store.SavePrefs(req, a.clk.nowStamp()); err != nil {
+		return fail(http.StatusInternalServerError, "保存设置失败")
+	}
+	if h != nil {
+		h.Info("管理员在页面更新了 NovaForge 巡检设置", "user", r.User.Name,
+			"crossLibraryDedup", req.CrossLibraryDedup, "excludedCount", len(cleanLibs))
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"saved": true,
+		"prefs": req,
 	})
 }
 

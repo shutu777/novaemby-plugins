@@ -315,7 +315,8 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		a.syncMgr.state.CurrentLibrary = "直扫重复电影与挂载 STRM 剧集"
 		a.syncMgr.mu.Unlock()
 
-		// 3a. 若单独运行重复扫描，先并发拉取 Movie
+		// 3a. 若单独运行重复扫描，先并发拉取 Movie（跳过已排除的媒体库）
+		excludedLibs := a.excludedLibrariesSet()
 		if mode == "duplicate" {
 			err := runFoldersConcurrent(ctx, validFolders, scanConcurrency, func(vf VirtualFolder) error {
 				if strings.EqualFold(vf.CollectionType, "tvshows") {
@@ -323,6 +324,9 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 				}
 				libID := vf.EffectiveID()
 				libName := strings.TrimSpace(vf.Name)
+				if excludedLibs[libName] {
+					return nil
+				}
 				return client.StreamItems(ctx, libID, "Movie", func(raw []hostMediaItem, _ int) error {
 					local := make([]MediaItem, 0, len(raw))
 					for _, it := range raw {
@@ -340,6 +344,15 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 			if err != nil {
 				return finishErr(fmt.Errorf("直扫电影失败: %w", err))
 			}
+		} else if len(excludedLibs) > 0 && len(movieCache) > 0 {
+			// mode=="all" 复用 scrape 阶段缓存的电影时，过滤掉已排除的媒体库
+			filtered := movieCache[:0]
+			for _, m := range movieCache {
+				if !excludedLibs[strings.TrimSpace(m.LibraryName)] {
+					filtered = append(filtered, m)
+				}
+			}
+			movieCache = filtered
 		}
 
 		var allDups []DuplicateMedia
@@ -352,7 +365,7 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 		allDups = append(allDups, movieDups...)
 		movieCache = nil
 
-		// 3b. 剧集单集：优先直扫挂载目录（极速！），目录不可读时自动回退 API
+		// 3b. 剧集单集：优先直扫挂载目录（极速！），目录不可读时自动回退 API；跳过已排除媒体库
 		var fsUsedAtomic atomic.Bool
 		var allFSFiles []fsMediaFile
 		var fsFilesMu sync.Mutex
@@ -363,6 +376,9 @@ func (a *application) executeFastScan(ctx context.Context, h *sdk.Host, mode str
 			}
 			libID := vf.EffectiveID()
 			libName := strings.TrimSpace(vf.Name)
+			if excludedLibs[libName] {
+				return nil
+			}
 
 			var readableRoots []string
 			for _, loc := range vf.Locations {
@@ -764,8 +780,7 @@ func (a *application) onEvent(h *sdk.Host, ev sdk.Event) {
 		}
 	case "library.scan_finished":
 		a.syncMgr.markDirty()
-		cfg := a.cfg()
-		if cfg.Bool("autoAnalyzeOnScan") {
+		if a.effectivePrefs().AutoAnalyzeOnScan {
 			a.syncMgr.mu.Lock()
 			canRun := !a.syncMgr.state.Running && time.Since(a.syncMgr.lastAutoSync) >= autoScanCooldown
 			if canRun {

@@ -483,3 +483,42 @@ func TestFastScanMountedSTRMFiles(t *testing.T) {
 		t.Fatalf("expected 2 cross-lib movie rows when enabled, got %d", len(d))
 	}
 }
+
+func TestSettingsAPIAndExcludedLibraries(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer st.Close()
+
+	app := newApplication()
+	app.store = st
+	routes := app.routes()
+	admin := &sdk.User{ID: "u1", Name: "shutu", IsAdmin: true}
+
+	resp := routes["POST /novaforge/api/settings"](nil, &sdk.Request{
+		Context: context.Background(),
+		User:    admin,
+		Body: []byte(`{
+			"defaultVersionMode": "dual",
+			"crossLibraryDedup": true,
+			"autoAnalyzeOnScan": true,
+			"deleteConcurrency": 1,
+			"excludedLibraries": ["虚拟库", "4K原盘", "虚拟库"]
+		}`),
+	})
+	if resp.Status != http.StatusOK {
+		t.Fatalf("save settings status=%d body=%s", resp.Status, string(resp.Body))
+	}
+	prefs := app.effectivePrefs()
+	if prefs.DefaultVersionMode != "dual" || !prefs.CrossLibraryDedup || !prefs.AutoAnalyzeOnScan || prefs.DeleteConcurrency != 1 {
+		t.Fatalf("unexpected saved prefs: %+v", prefs)
+	}
+	if len(prefs.ExcludedLibraries) != 2 {
+		t.Fatalf("expected deduplicated 2 excluded libs, got %+v", prefs.ExcludedLibraries)
+	}
+	exSet := app.excludedLibrariesSet()
+	if !exSet["虚拟库"] || !exSet["4K原盘"] {
+		t.Fatalf("unexpected excluded set: %+v", exSet)
+	}
+}

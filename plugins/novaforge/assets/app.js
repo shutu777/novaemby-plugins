@@ -29,6 +29,7 @@
       openGroups: {},
     },
     testConn: null,
+    libraries: null,
     modalCleanup: null,
   };
 
@@ -213,7 +214,7 @@
       if (state.view === "overview") renderOverview();
       else if (state.view === "scrape") await renderScrapeView();
       else if (state.view === "duplicates") await renderDuplicateView();
-      else if (state.view === "settings") renderSettingsView();
+      else if (state.view === "settings") await renderSettingsView();
     } catch (e) {
       showError(e.message);
     }
@@ -1015,12 +1016,23 @@
     loadPage();
   }
 
-  // ───── 视图 4：连接与维护 ─────
+  // ───── 视图 4：连接与维护（内置可编辑插件设置 + 排除媒体库） ─────
 
-  function renderSettingsView() {
+  async function renderSettingsView() {
     const b = state.boot;
     const cfg = b.config || {};
     const tc = state.testConn;
+
+    if (!state.libraries && cfg.apiKeyConfigured) {
+      try {
+        const lr = await C.api("./api/libraries");
+        state.libraries = lr.libraries || [];
+      } catch {
+        state.libraries = [];
+      }
+    }
+    const allLibs = state.libraries || [];
+    const excludedSet = new Set(cfg.excludedLibraries || []);
 
     const connBanner = tc ? (tc.ok
       ? `<div class="callout tone-emerald" style="margin-top:16px;">
@@ -1039,27 +1051,103 @@
           </div>
         </div>`) : "";
 
+    const libPillsHTML = allLibs.length
+      ? allLibs.map((l) => {
+          const ex = excludedSet.has(l.name);
+          return `<button type="button" class="lib-pill ${ex ? "is-excluded" : ""}" data-ex-lib="${C.esc(l.name)}">
+            <span>${ex ? "✕" : "+"}</span>
+            <span>${C.esc(l.name)}</span>
+            ${l.isVirtual ? `<span class="lib-pill-tag">虚拟库</span>` : ""}
+          </button>`;
+        }).join("")
+      : `<p class="card-sub">暂未获取到媒体库列表（请先配置 API 密钥或点击「测试回环连接」刷新）。</p>`;
+
     $("view").innerHTML = `<div class="stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">巡检与查重设置</h2>
+            <p class="card-sub">在此直接修改查重模式、跨库查重开关与排除媒体库，保存后立即生效（下一次直扫按新规则执行）</p>
+          </div>
+          <button type="button" class="btn btn-primary small" id="btnSaveSettings">${C.icon("check", 14)}<span>保存设置</span></button>
+        </div>
+
+        <div class="kv-list">
+          <div class="kv-row">
+            <div>
+              <div style="font-weight:600;">跨媒体库查重检测</div>
+              <div class="card-sub">开启后电影与剧集按全局 TMDB ID 跨库查重；关闭时仅在各自媒体库内部查重</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="cfgCrossLib" ${cfg.crossLibraryDedup !== false ? "checked" : ""}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="kv-row">
+            <div>
+              <div style="font-weight:600;">默认重复判定模式</div>
+              <div class="card-sub">单版本库显示 2+ 重复；双版本库（如 1080P + 4K 共存）仅显示 3+ 重复</div>
+            </div>
+            <select id="cfgDupMode" aria-label="默认重复判定模式">
+              <option value="single"${cfg.defaultVersionMode !== "dual" ? " selected" : ""}>单版本库 (2+ 重复)</option>
+              <option value="dual"${cfg.defaultVersionMode === "dual" ? " selected" : ""}>双版本库 (3+ 重复)</option>
+            </select>
+          </div>
+
+          <div class="kv-row">
+            <div>
+              <div style="font-weight:600;">扫库完成后自动巡检</div>
+              <div class="card-sub">收到宿主 library.scan_finished 事件后自动在后台触发极速巡检（内置 5 分钟冷却）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="cfgAutoScan" ${cfg.autoAnalyzeOnScan ? "checked" : ""}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="kv-row">
+            <div>
+              <div style="font-weight:600;">批量删除并发数</div>
+              <div class="card-sub">NovaEmby 深度删除内部使用排他锁，强烈建议保持 1（串行 + 503 自动退避重试）</div>
+            </div>
+            <select id="cfgDelConc" aria-label="批量删除并发数">
+              ${[1, 2, 3, 4, 5].map((n) => `<option value="${n}"${(cfg.deleteConcurrency || 1) === n ? " selected" : ""}>${n} 并发${n === 1 ? "（推荐）" : ""}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+
+        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:620;font-size:13.5px;">查重排除媒体库 <span class="chip ${excludedSet.size ? "tone-rose" : ""}" id="exCountChip">已排除 ${excludedSet.size} 个</span></div>
+              <div class="card-sub">点击下方媒体库即可切换排除状态；被排除的虚拟库或独立实体库不参与重复媒体检测与跨库查重</div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn small" id="btnExVirtual">一键排除虚拟库</button>
+              <button type="button" class="btn btn-ghost small" id="btnExClear">清空排除</button>
+            </div>
+          </div>
+          <div class="lib-picker" id="libPicker">${libPillsHTML}</div>
+        </div>
+      </section>
+
       <div class="settings-grid">
         <section class="card">
           <div class="card-head">
-            <div><h2 class="card-title">宿主回环连接与安全策略</h2><p class="card-sub">仅允许回环地址访问宿主，管理员密钥绝不回显或外传</p></div>
-            <button type="button" class="btn btn-primary small" id="btnTestConn">${C.icon("shield", 14)}<span>测试回环连接</span></button>
+            <div><h2 class="card-title">宿主回环连接</h2><p class="card-sub">密钥仅在 NovaEmby「插件设置」安全配置，不向浏览器回显</p></div>
+            <button type="button" class="btn small" id="btnTestConn">${C.icon("shield", 14)}<span>测试回环连接</span></button>
           </div>
           <div class="kv-list">
             <div class="kv-row"><span class="kv-k">宿主回环地址</span><span class="kv-v"><code>${C.esc(cfg.serverUrl || "自动探测 8096/8098")}</code></span></div>
             <div class="kv-row"><span class="kv-k">管理员 API 密钥</span><span class="kv-v"><span class="chip ${cfg.apiKeyConfigured ? "tone-emerald" : "tone-rose"}">${cfg.apiKeyConfigured ? "已安全配置（不回显）" : "未配置"}</span></span></div>
-            <div class="kv-row"><span class="kv-k">默认重复判定模式</span><span class="kv-v">${cfg.defaultVersionMode === "dual" ? "双版本库（3+ 重复）" : "单版本库（2+ 重复）"}</span></div>
-            <div class="kv-row"><span class="kv-k">跨媒体库查重检测</span><span class="kv-v"><span class="chip ${cfg.crossLibraryDedup !== false ? "tone-emerald" : ""}">${cfg.crossLibraryDedup !== false ? "已开启（全局 TMDB 跨库）" : "已关闭（仅同库查重）"}</span></span></div>
-            <div class="kv-row"><span class="kv-k">扫库完成自动巡检</span><span class="kv-v">${cfg.autoAnalyzeOnScan ? "已开启" : "已关闭"}</span></div>
-            <div class="kv-row"><span class="kv-k">批量删除并发限制</span><span class="kv-v tabular">${C.formatCount(cfg.deleteConcurrency || 3)} 并发</span></div>
           </div>
           ${connBanner}
         </section>
 
         <section class="card">
           <div class="card-head">
-            <div><h2 class="card-title">本地缓存维护</h2><p class="card-sub">以下操作仅管理插件本地 SQLite 索引，不会删除真实媒体文件</p></div>
+            <div><h2 class="card-title">巡检与缓存维护</h2><p class="card-sub">以下操作仅管理插件本地巡检结果，不会删除真实媒体文件</p></div>
           </div>
           <div class="stack" style="gap:10px;">
             <button type="button" class="btn btn-primary" id="btnSyncAll">${C.icon("play", 14)}<span>全量极速巡检（刮削 + 重复）</span></button>
@@ -1067,16 +1155,70 @@
             <button type="button" class="btn" id="btnSyncDup">${C.icon("copy", 14)}<span>仅极速直扫重复媒体</span></button>
             <button type="button" class="btn btn-danger-soft" id="btnClearCache">${C.icon("trash", 14)}<span>清空本地巡检结果</span></button>
           </div>
-          <p class="card-sub" style="margin-top:16px;">如需修改密钥或计划任务周期，请通过 NovaEmby 顶栏「插件设置」或控制台「计划任务 → NovaForge」调整。</p>
         </section>
       </div>
     </div>`;
+
+    const refreshExUI = () => {
+      $("exCountChip").textContent = `已排除 ${excludedSet.size} 个`;
+      $("exCountChip").className = `chip ${excludedSet.size ? "tone-rose" : ""}`;
+      $("libPicker").querySelectorAll("[data-ex-lib]").forEach((btn) => {
+        const ex = excludedSet.has(btn.dataset.exLib);
+        btn.classList.toggle("is-excluded", ex);
+        btn.firstElementChild.textContent = ex ? "✕" : "+";
+      });
+    };
+
+    $("libPicker").querySelectorAll("[data-ex-lib]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const name = btn.dataset.exLib;
+        if (excludedSet.has(name)) excludedSet.delete(name);
+        else excludedSet.add(name);
+        refreshExUI();
+      });
+    });
+    $("btnExVirtual").addEventListener("click", () => {
+      let added = 0;
+      allLibs.forEach((l) => { if (l.isVirtual) { excludedSet.add(l.name); added++; } });
+      refreshExUI();
+      C.toast(added > 0 ? `已勾选 ${added} 个虚拟库，请点击右上角「保存设置」` : "未检测到无物理路径的虚拟库，你也可以手动点击任意库排除");
+    });
+    $("btnExClear").addEventListener("click", () => {
+      excludedSet.clear();
+      refreshExUI();
+    });
+
+    $("btnSaveSettings").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        await C.api("./api/settings", {
+          method: "POST",
+          body: {
+            defaultVersionMode: $("cfgDupMode").value,
+            crossLibraryDedup: $("cfgCrossLib").checked,
+            autoAnalyzeOnScan: $("cfgAutoScan").checked,
+            deleteConcurrency: Number($("cfgDelConc").value) || 1,
+            excludedLibraries: Array.from(excludedSet),
+          },
+        });
+        C.toast("设置已保存，将在下一次极速直扫时生效");
+        await loadBootstrap(true);
+        await renderSettingsView();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     $("btnTestConn").addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
       try {
         state.testConn = await C.api("./api/test-connection", { method: "POST" });
+        const lr = await C.api("./api/libraries");
+        state.libraries = lr.libraries || [];
       } catch (err) {
         state.testConn = { ok: false, error: err.message };
       } finally {
