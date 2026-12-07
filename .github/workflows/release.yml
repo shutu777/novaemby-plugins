@@ -36,8 +36,10 @@ jobs:
 
       - name: 检查与测试
         run: |
-          node --check plugins/playback-reporting/assets/app.js
-          node --check plugins/playback-reporting/assets/core.js
+          shopt -s nullglob
+          for f in plugins/*/assets/*.js; do
+            node --check "$f"
+          done
           go vet ./...
           go test -race -count=1 ./...
           for dir in plugins/*/; do
@@ -58,7 +60,6 @@ jobs:
           changed=0
           for dir in plugins/*/; do
             [ -f "${dir%/}/manifest.json" ] || continue
-            [ "${dir%/}" = "plugins/playback-reporting" ] || continue
             dir="${dir%/}"
             read -r id version < <(go run ./tools/mkrepo info -plugin "$dir")
             if go run ./tools/mkrepo has -index index.json -id "$id" -version "$version"; then
