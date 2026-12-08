@@ -22,7 +22,7 @@ var assetsFS embed.FS
 const (
 	cspHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
 		"connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
-	maxBatchItems = 200
+	maxBatchItems = 500
 )
 
 func fail(status int, message string) *sdk.Response {
@@ -568,9 +568,11 @@ func (a *application) deleteScrapeAnomaliesAPI(h *sdk.Host, r *sdk.Request) *sdk
 		return fail(http.StatusInternalServerError, "校验待删除条目失败")
 	}
 	targetIDs := make([]string, 0, len(allowed))
+	pathMap := make(map[string]string, len(allowed))
 	for _, id := range cleanIDs {
-		if _, ok := allowed[id]; ok {
+		if item, ok := allowed[id]; ok {
 			targetIDs = append(targetIDs, id)
+			pathMap[id] = item.Path
 		}
 	}
 	if len(targetIDs) == 0 {
@@ -585,7 +587,7 @@ func (a *application) deleteScrapeAnomaliesAPI(h *sdk.Host, r *sdk.Request) *sdk
 	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
 	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
 	defer cancel()
-	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteItem)
+	succeeded, failed, failedDetails := deleteItemsSmart(delCtx, client, targetIDs, pathMap, a.deleteConcurrency())
 	if len(succeeded) > 0 {
 		_ = a.store.RemoveItems(succeeded)
 		if h != nil {
@@ -594,9 +596,10 @@ func (a *application) deleteScrapeAnomaliesAPI(h *sdk.Host, r *sdk.Request) *sdk
 		}
 	}
 	return sdk.JSON(http.StatusOK, map[string]any{
-		"deletedCount": len(succeeded),
-		"failedCount":  len(failed),
-		"failedItems":  failed,
+		"deletedCount":  len(succeeded),
+		"failedCount":   len(failed),
+		"failedItems":   failed,
+		"failedDetails": failedDetails,
 	})
 }
 
@@ -663,7 +666,7 @@ func (a *application) previewDuplicateCleanupAPI(_ *sdk.Host, r *sdk.Request) *s
 	if totalGroups > 0 {
 		pages = int((totalGroups + int64(size) - 1) / int64(size))
 	}
-	return sdk.JSON(http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"groups":           groups,
 		"totalGroups":      totalGroups,
 		"page":             minInt(page, pages),
@@ -671,7 +674,27 @@ func (a *application) previewDuplicateCleanupAPI(_ *sdk.Host, r *sdk.Request) *s
 		"pages":            pages,
 		"totalDeleteCount": sum.DeletableCount,
 		"totalFreedSize":   sum.ReclaimableBytes,
-	})
+	}
+	if r.Query.Get("hostInfo") == "1" {
+		if client, err := a.novaClient(); err == nil {
+			var pageDelIDs []string
+			for _, g := range groups {
+				for _, it := range g.Items {
+					if it.ShouldDelete && validateItemID(it.ItemID) == nil {
+						pageDelIDs = append(pageDelIDs, it.ItemID)
+					}
+				}
+			}
+			if len(pageDelIDs) > 0 {
+				infoCtx, cancel := context.WithTimeout(r.Context, 3*time.Second)
+				defer cancel()
+				if info, err := client.DeleteInfo(infoCtx, pageDelIDs); err == nil {
+					resp["hostDeletePathsCount"] = len(info.PathsToDelete)
+				}
+			}
+		}
+	}
+	return sdk.JSON(http.StatusOK, resp)
 }
 
 func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
@@ -698,6 +721,7 @@ func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 
 	var targetIDs []string
 	sizeMap := map[string]int64{}
+	pathMap := map[string]string{}
 
 	if req.DeleteAll {
 		list, err := a.store.CollectAllAutoDeleteDuplicates(req.MinCount)
@@ -708,6 +732,7 @@ func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 			if validateItemID(d.ItemID) == nil {
 				targetIDs = append(targetIDs, d.ItemID)
 				sizeMap[d.ItemID] = d.FileSize
+				pathMap[d.ItemID] = d.Path
 			}
 		}
 	} else {
@@ -727,24 +752,26 @@ func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 			if d, ok := allowed[id]; ok {
 				targetIDs = append(targetIDs, id)
 				sizeMap[id] = d.FileSize
+				pathMap[id] = d.Path
 			}
 		}
 	}
 
 	if len(targetIDs) == 0 {
 		return sdk.JSON(http.StatusOK, map[string]any{
-			"deletedCount": 0,
-			"freedSize":    0,
-			"failedCount":  0,
-			"failedItems":  []string{},
+			"deletedCount":  0,
+			"freedSize":     0,
+			"failedCount":   0,
+			"failedItems":   []string{},
+			"failedDetails": []DeleteFailureDetail{},
 		})
 	}
 
 	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
-	// 统一复用与刮削异常删除一致的 client.DeleteItem（DELETE /emby/Items/{id}）
+	// 优先走 NovaEmby 0.17.79 批量删除，遇到旧宿主或同目录多版本 409 自动降级逐条并按 MediaSourceId 精准单删
 	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
 	defer cancel()
-	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteItem)
+	succeeded, failed, failedDetails := deleteItemsSmart(delCtx, client, targetIDs, pathMap, a.deleteConcurrency())
 	var freed int64
 	for _, id := range succeeded {
 		freed += sizeMap[id]
@@ -758,10 +785,11 @@ func (a *application) cleanupDuplicatesAPI(h *sdk.Host, r *sdk.Request) *sdk.Res
 	}
 
 	return sdk.JSON(http.StatusOK, map[string]any{
-		"deletedCount": len(succeeded),
-		"freedSize":    freed,
-		"failedCount":  len(failed),
-		"failedItems":  failed,
+		"deletedCount":  len(succeeded),
+		"freedSize":     freed,
+		"failedCount":   len(failed),
+		"failedItems":   failed,
+		"failedDetails": failedDetails,
 	})
 }
 
@@ -967,7 +995,7 @@ func (a *application) deleteProbeFailuresAPI(h *sdk.Host, r *sdk.Request) *sdk.R
 	// 使用独立超时上下文，避免前端/反代断连导致宿主深度删除中途 context canceled
 	delCtx, cancel := context.WithTimeout(context.Background(), 280*time.Second)
 	defer cancel()
-	succeeded, failed := deleteConcurrent(delCtx, targetIDs, a.deleteConcurrency(), client.DeleteItem)
+	succeeded, failed, failedDetails := deleteItemsSmart(delCtx, client, targetIDs, nil, a.deleteConcurrency())
 	if len(succeeded) > 0 {
 		_ = a.store.RemoveItems(succeeded)
 		if h != nil {
@@ -976,9 +1004,10 @@ func (a *application) deleteProbeFailuresAPI(h *sdk.Host, r *sdk.Request) *sdk.R
 		}
 	}
 	return sdk.JSON(http.StatusOK, map[string]any{
-		"deletedCount": len(succeeded),
-		"failedCount":  len(failed),
-		"failedItems":  failed,
+		"deletedCount":  len(succeeded),
+		"failedCount":   len(failed),
+		"failedItems":   failed,
+		"failedDetails": failedDetails,
 	})
 }
 

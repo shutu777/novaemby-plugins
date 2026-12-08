@@ -129,6 +129,11 @@ func (e *hostHTTPError) Error() string {
 		return "宿主返回 403：该 API 密钥缺少管理员权限"
 	case http.StatusNotFound:
 		return "宿主返回 404：目标条目或接口不存在"
+	case http.StatusConflict:
+		if e.Detail != "" {
+			return fmt.Sprintf("宿主返回 409 冲突（多版本深度删除保护）：%s", e.Detail)
+		}
+		return "宿主返回 409 冲突：同目录多版本在深度删除模式下需按 MediaSourceId 单删，避免误删共享目录"
 	default:
 		if e.Detail != "" {
 			return fmt.Sprintf("宿主接口返回 %d：%s", e.Status, e.Detail)
@@ -289,8 +294,10 @@ type hostMediaItem struct {
 	ParentIndexNumber int               `json:"ParentIndexNumber"`
 	DateLastSaved     string            `json:"DateLastSaved"`
 	MediaSources      []struct {
-		Size    int64 `json:"Size"`
-		Bitrate int64 `json:"Bitrate"`
+		ID      string `json:"Id"`
+		Path    string `json:"Path"`
+		Size    int64  `json:"Size"`
+		Bitrate int64  `json:"Bitrate"`
 	} `json:"MediaSources"`
 }
 
@@ -509,10 +516,200 @@ func (c *novaClient) DeleteItem(ctx context.Context, itemID string) error {
 	})
 }
 
-// DeleteVersion 删除重复媒体的指定版本。
-// NovaEmby 未实现 POST /emby/Items/{id}/DeleteVersion，统一复用与刮削异常删除一致的 DeleteItem 深度删除接口。
-func (c *novaClient) DeleteVersion(ctx context.Context, itemID string) error {
-	return c.DeleteItem(ctx, itemID)
+// DeleteMediaSource 按 MediaSourceId 精准单删多版本条目中的指定版本（NovaEmby 0.17.79 起支持）。
+// 优先使用 DELETE /emby/Items/{itemID}?MediaSourceId={mediaSourceID}，若不支持再尝试 DELETE /emby/Items/{mediaSourceID}。
+func (c *novaClient) DeleteMediaSource(ctx context.Context, itemID, mediaSourceID string) error {
+	if err := validateItemID(itemID); err != nil {
+		return err
+	}
+	if err := validateItemID(mediaSourceID); err != nil {
+		return fmt.Errorf("无效的 MediaSourceId")
+	}
+	return c.doDeleteWithRetry(ctx, func() (int, error) {
+		q := url.Values{}
+		q.Set("MediaSourceId", mediaSourceID)
+		_, status, _, err := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(itemID)+"?"+q.Encode())
+		if err == nil {
+			return status, nil
+		}
+		if mediaSourceID != itemID && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
+			_, status2, _, err2 := c.do(ctx, http.MethodDelete, "/emby/Items/"+url.PathEscape(mediaSourceID))
+			return status2, err2
+		}
+		return status, err
+	})
+}
+
+// resolveMediaSourceID 查询宿主的 MediaSources 并按目标文件路径匹配对应的 MediaSourceId（用于同目录多版本 409 精准单删）。
+func (c *novaClient) resolveMediaSourceID(ctx context.Context, itemID, targetPath string) (string, error) {
+	if err := validateItemID(itemID); err != nil {
+		return "", err
+	}
+	q := url.Values{}
+	q.Set("Ids", itemID)
+	q.Set("Fields", "MediaSources,Path")
+	var resp hostItemsResponse
+	if err := c.getJSON(ctx, "/emby/Items?"+q.Encode(), &resp); err != nil {
+		return "", err
+	}
+	wantPath := normalizeMatchPath(targetPath)
+	for _, it := range resp.Items {
+		if it.ID != itemID {
+			continue
+		}
+		if len(it.MediaSources) == 0 {
+			return "", nil
+		}
+		// 1. 优先按完整路径精确匹配
+		if wantPath != "" {
+			for _, ms := range it.MediaSources {
+				msID := strings.TrimSpace(ms.ID)
+				if msID == "" || validateItemID(msID) != nil {
+					continue
+				}
+				if normalizeMatchPath(ms.Path) == wantPath {
+					return msID, nil
+				}
+			}
+			// 2. 次选按文件名唯一匹配（兼容容器路径前缀差异）
+			wantBase := pathBaseLower(wantPath)
+			matched := ""
+			hits := 0
+			for _, ms := range it.MediaSources {
+				msID := strings.TrimSpace(ms.ID)
+				if msID == "" || validateItemID(msID) != nil {
+					continue
+				}
+				if wantBase != "" && pathBaseLower(ms.Path) == wantBase {
+					matched = msID
+					hits++
+				}
+			}
+			if hits == 1 {
+				return matched, nil
+			}
+		}
+		// 3. 若该条目自身仅挂了单个 MediaSource，且其 ID 与条目 ID 不同，可直接用它精准单删
+		if len(it.MediaSources) == 1 {
+			msID := strings.TrimSpace(it.MediaSources[0].ID)
+			if msID != "" && validateItemID(msID) == nil {
+				return msID, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func normalizeMatchPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return strings.ReplaceAll(p, "\\", "/")
+}
+
+func pathBaseLower(p string) string {
+	n := normalizeMatchPath(p)
+	if n == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(n, "/"); idx >= 0 {
+		n = n[idx+1:]
+	}
+	return strings.ToLower(strings.TrimSpace(n))
+}
+
+func isHostConflict(err error) bool {
+	var he *hostHTTPError
+	return errors.As(err, &he) && he.Status == http.StatusConflict
+}
+
+func isHostAuthError(err error) bool {
+	var he *hostHTTPError
+	return errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden)
+}
+
+// DeleteItemSmart 删除宿主条目；当 NovaEmby 0.17.79 因同目录多版本深度删除保护返回 409 时，
+// 自动按路径反查 MediaSourceId 并尝试精准单删该版本。
+func (c *novaClient) DeleteItemSmart(ctx context.Context, itemID, targetPath string) error {
+	err := c.DeleteItem(ctx, itemID)
+	if err == nil || !isHostConflict(err) {
+		return err
+	}
+	msID, rerr := c.resolveMediaSourceID(ctx, itemID, targetPath)
+	if rerr != nil || msID == "" {
+		return err
+	}
+	return c.DeleteMediaSource(ctx, itemID, msID)
+}
+
+// DeleteItemsBatch 调用 NovaEmby 0.17.79 增强的批量删除接口（POST /emby/Items/Delete JSON 体，单次上限 500，缺失 ID 幂等跳过）。
+// 若宿主不支持或批内触发冲突/权限错误，返回错误以便调用方回退到逐条精准删除。
+func (c *novaClient) DeleteItemsBatch(ctx context.Context, itemIDs []string) error {
+	if len(itemIDs) == 0 {
+		return nil
+	}
+	clean := make([]string, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if err := validateItemID(id); err != nil {
+			return err
+		}
+		clean = append(clean, id)
+	}
+	payload, err := json.Marshal(map[string][]string{"Ids": clean})
+	if err != nil {
+		return err
+	}
+	return c.doDeleteWithRetry(ctx, func() (int, error) {
+		_, status, _, err := c.doWithBody(ctx, http.MethodPost, "/emby/Items/Delete", payload, "application/json")
+		return status, err
+	})
+}
+
+// errDeleteInfoNotSupported 表示宿主版本低于 0.17.79，未提供批量 DeleteInfo 接口。
+var errDeleteInfoNotSupported = errors.New("当前 NovaEmby 宿主版本不支持批量 DeleteInfo 预览接口（需 0.17.79 或更新版本）")
+
+// DeleteInfoResult 封装宿主 GET /emby/Items/DeleteInfo?Ids=... 的返回结果。
+type DeleteInfoResult struct {
+	PathsToDelete []string `json:"PathsToDelete"`
+	Supported     bool     `json:"supported"`
+}
+
+// DeleteInfo 查询宿主批量删除预览（NovaEmby 0.17.79 起提供）。
+// 低版本宿主返回 404/405/501 时返回 errDeleteInfoNotSupported，调用方可优雅降级。
+func (c *novaClient) DeleteInfo(ctx context.Context, itemIDs []string) (*DeleteInfoResult, error) {
+	if len(itemIDs) == 0 {
+		return &DeleteInfoResult{PathsToDelete: []string{}, Supported: true}, nil
+	}
+	clean := make([]string, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if validateItemID(id) == nil {
+			clean = append(clean, id)
+		}
+	}
+	if len(clean) == 0 {
+		return &DeleteInfoResult{PathsToDelete: []string{}, Supported: true}, nil
+	}
+	if len(clean) > 500 {
+		clean = clean[:500]
+	}
+	q := url.Values{}
+	q.Set("Ids", strings.Join(clean, ","))
+	var raw struct {
+		PathsToDelete []string `json:"PathsToDelete"`
+	}
+	if err := c.getJSON(ctx, "/emby/Items/DeleteInfo?"+q.Encode(), &raw); err != nil {
+		var he *hostHTTPError
+		if errors.As(err, &he) && (he.Status == http.StatusNotFound || he.Status == http.StatusMethodNotAllowed || he.Status == http.StatusNotImplemented) {
+			return nil, errDeleteInfoNotSupported
+		}
+		return nil, err
+	}
+	paths := raw.PathsToDelete
+	if paths == nil {
+		paths = []string{}
+	}
+	return &DeleteInfoResult{PathsToDelete: paths, Supported: true}, nil
 }
 
 var deleteRetryBackoffs = []time.Duration{

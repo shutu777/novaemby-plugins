@@ -1030,7 +1030,8 @@
           closeModal();
           const deleted = C.num(out && out.deletedCount);
           const failed = C.num(out && out.failedCount);
-          C.toast(`删除完成：成功 ${deleted} 个${failed ? `，失败 ${failed} 个` : ""}`);
+          const firstErr = (out && Array.isArray(out.failedDetails) && out.failedDetails[0] && out.failedDetails[0].error) || "";
+          C.toast(`删除完成：成功 ${deleted} 个${failed ? `，失败 ${failed} 个${firstErr ? `（${firstErr}）` : ""}` : ""}`);
           await loadBootstrap(true);
           await renderScrapeView();
         } catch (err) {
@@ -1306,8 +1307,9 @@
           const deleted = C.num(out && out.deletedCount);
           const failed = C.num(out && out.failedCount);
           const freed = C.num(out && out.freedSize);
+          const firstErr = (out && Array.isArray(out.failedDetails) && out.failedDetails[0] && out.failedDetails[0].error) || "";
           const freedPart = freed > 0 ? `，释放 ${C.formatSize(freed)}` : "";
-          const failPart = failed > 0 ? `，失败 ${failed} 个` : "";
+          const failPart = failed > 0 ? `，失败 ${failed} 个${firstErr ? `（${firstErr}）` : ""}` : "";
           C.toast(`清理完成：成功删除 ${deleted} 个版本${freedPart}${failPart}`);
           await loadBootstrap(true);
           await renderDuplicateView();
@@ -1852,7 +1854,7 @@
             const btn = ev.currentTarget;
             btn.disabled = true;
             const ids = list.map((it) => it.itemId);
-            const batchSize = 200;
+            const batchSize = 500;
             let totalDeleted = 0;
             let totalFailed = 0;
             let firstErr = "";
@@ -1866,12 +1868,12 @@
                   method: "POST",
                   body: { items: chunk, confirm: true },
                 });
-                const failedSet = new Set((res.failedItems || []).map((x) => x.itemId));
+                const failedSet = new Set((res.failedItems || []).map((x) => (typeof x === "string" ? x : x && x.itemId)).filter(Boolean));
                 chunk.forEach((id) => { if (!failedSet.has(id)) f.selected.delete(id); });
                 totalDeleted += C.num(res.deletedCount);
                 totalFailed += C.num(res.failedCount);
-                if (!firstErr && res.failedItems && res.failedItems.length) {
-                  firstErr = res.failedItems[0].error || "";
+                if (!firstErr && Array.isArray(res.failedDetails) && res.failedDetails.length) {
+                  firstErr = res.failedDetails[0].error || "";
                 }
               }
               closeModal();

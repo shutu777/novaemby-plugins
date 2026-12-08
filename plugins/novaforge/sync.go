@@ -866,8 +866,70 @@ func (a *application) checkFreshness(ctx context.Context) FreshnessInfo {
 	return info
 }
 
-// deleteConcurrent 受控并发删除，避免过载宿主并保证结果汇总线程安全。
-func deleteConcurrent(ctx context.Context, ids []string, concurrency int, fn func(context.Context, string) error) (succeeded []string, failed []string) {
+// DeleteFailureDetail 记录单条删除失败的原因，供前端展示清晰提示（如 409 多版本冲突）。
+type DeleteFailureDetail struct {
+	ItemID string `json:"itemId"`
+	Error  string `json:"error"`
+}
+
+const hostBatchDeleteLimit = 500
+
+// deleteItemsSmart 结合 NovaEmby 0.17.79 批量删除（单批上限 500、缺失 ID 幂等跳过）与单条智能删除（支持 409 按 MediaSourceId 精准单删）。
+// 若宿主不支持批量 JSON 体或批内触发 409/部分错误，自动无缝降级到受控并发的逐条 DeleteItemSmart，确保单条异常不拖垮整批。
+// 若宿主返回 401/403 鉴权或权限错误，直接快速失败，避免对整批条目发起无意义的逐条重试。
+func deleteItemsSmart(ctx context.Context, client *novaClient, ids []string, pathByID map[string]string, concurrency int) (succeeded []string, failed []string, details []DeleteFailureDetail) {
+	succeeded = []string{}
+	failed = []string{}
+	details = []DeleteFailureDetail{}
+	if len(ids) == 0 {
+		return succeeded, failed, details
+	}
+	if len(ids) == 1 {
+		id := ids[0]
+		if err := client.DeleteItemSmart(ctx, id, pathByID[id]); err != nil {
+			return succeeded, []string{id}, []DeleteFailureDetail{{ItemID: id, Error: err.Error()}}
+		}
+		return []string{id}, failed, details
+	}
+
+	for start := 0; start < len(ids); start += hostBatchDeleteLimit {
+		end := start + hostBatchDeleteLimit
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			for _, id := range chunk {
+				failed = append(failed, id)
+				details = append(details, DeleteFailureDetail{ItemID: id, Error: "删除超时或已取消"})
+			}
+			continue
+		}
+		err := client.DeleteItemsBatch(ctx, chunk)
+		if err == nil {
+			succeeded = append(succeeded, chunk...)
+			continue
+		}
+		if isHostAuthError(err) {
+			// 401/403 属于整批鉴权/权限错误，直接快速失败，避免逐条打爆宿主
+			for _, id := range ids[start:] {
+				failed = append(failed, id)
+				details = append(details, DeleteFailureDetail{ItemID: id, Error: err.Error()})
+			}
+			return succeeded, failed, details
+		}
+		// 批量失败（如旧版宿主不支持 JSON 体、或批内含 409 同目录多版本需按 MediaSourceId 单删）-> 自动降级逐条智能删除
+		okPart, failPart, detPart := deleteConcurrentDetailed(ctx, chunk, concurrency, func(c context.Context, id string) error {
+			return client.DeleteItemSmart(c, id, pathByID[id])
+		})
+		succeeded = append(succeeded, okPart...)
+		failed = append(failed, failPart...)
+		details = append(details, detPart...)
+	}
+	return succeeded, failed, details
+}
+
+func deleteConcurrentDetailed(ctx context.Context, ids []string, concurrency int, fn func(context.Context, string) error) (succeeded []string, failed []string, details []DeleteFailureDetail) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -882,6 +944,7 @@ func deleteConcurrent(ctx context.Context, ids []string, concurrency int, fn fun
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			mu.Lock()
 			failed = append(failed, id)
+			details = append(details, DeleteFailureDetail{ItemID: id, Error: "删除超时或已取消"})
 			mu.Unlock()
 			continue
 		}
@@ -894,6 +957,7 @@ func deleteConcurrent(ctx context.Context, ids []string, concurrency int, fn fun
 			if err := fn(ctx, id); err != nil {
 				mu.Lock()
 				failed = append(failed, id)
+				details = append(details, DeleteFailureDetail{ItemID: id, Error: err.Error()})
 				mu.Unlock()
 				return
 			}
@@ -903,5 +967,5 @@ func deleteConcurrent(ctx context.Context, ids []string, concurrency int, fn fun
 		}()
 	}
 	wg.Wait()
-	return succeeded, failed
+	return succeeded, failed, details
 }

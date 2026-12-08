@@ -939,3 +939,175 @@ func TestDeleteProbeFailuresAPI(t *testing.T) {
 		t.Fatalf("expected 2 host delete calls, got %v", deleted)
 	}
 }
+
+func TestDeleteItemSmart_409FallbackToMediaSource(t *testing.T) {
+	var calls []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.RequestURI())
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/emby/Items/mv100":
+			if r.URL.Query().Get("MediaSourceId") == "ms_1080p" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			// 模拟 NovaEmby 0.17.79 同目录多版本深度删除 409 防误删
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte("同目录多版本请指定 MediaSourceId"))
+		case r.Method == http.MethodGet && r.URL.Path == "/emby/Items":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id": "mv100",
+						"MediaSources": []map[string]any{
+							{"Id": "ms_4k", "Path": "/media/movies/Dune/Dune.2160p.mkv", "Size": 40_000_000_000},
+							{"Id": "ms_1080p", "Path": "/media/movies/Dune/Dune.1080p.mkv", "Size": 8_000_000_000},
+						},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := newNovaClient(srv.URL, "test-key")
+	if err != nil {
+		t.Fatalf("newNovaClient: %v", err)
+	}
+	if err := client.DeleteItemSmart(context.Background(), "mv100", "/media/movies/Dune/Dune.1080p.mkv"); err != nil {
+		t.Fatalf("expected 409 to recover via MediaSourceId, got err: %v (calls=%v)", err, calls)
+	}
+	foundMediaSourceDelete := false
+	for _, c := range calls {
+		if strings.Contains(c, "DELETE /emby/Items/mv100?MediaSourceId=ms_1080p") {
+			foundMediaSourceDelete = true
+		}
+	}
+	if !foundMediaSourceDelete {
+		t.Fatalf("expected MediaSourceId delete call, got %v", calls)
+	}
+}
+
+func TestDeleteItemsSmart_BatchAndFallback(t *testing.T) {
+	// 1. 0.17.79 批量 JSON 删除直接成功
+	var batchGot []string
+	srvBatch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/emby/Items/Delete" {
+			var body struct {
+				Ids []string `json:"Ids"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			batchGot = body.Ids
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvBatch.Close()
+
+	c1, err := newNovaClient(srvBatch.URL, "test-key")
+	if err != nil {
+		t.Fatalf("newNovaClient: %v", err)
+	}
+	ok1, fail1, det1 := deleteItemsSmart(context.Background(), c1, []string{"a1", "a2", "a3"}, nil, 1)
+	if len(ok1) != 3 || len(fail1) != 0 || len(det1) != 0 {
+		t.Fatalf("unexpected batch result: ok=%v fail=%v det=%v", ok1, fail1, det1)
+	}
+	if len(batchGot) != 3 {
+		t.Fatalf("expected 3 IDs in batch body, got %v", batchGot)
+	}
+
+	// 2. 批量返回 409 时自动降级逐条智能删除，并收集失败详情
+	srvFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/emby/Items/Delete":
+			w.WriteHeader(http.StatusConflict)
+		case r.Method == http.MethodDelete && r.URL.Path == "/emby/Items/ok1":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/emby/Items/bad1":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("disk io error"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srvFallback.Close()
+
+	c2, err := newNovaClient(srvFallback.URL, "test-key")
+	if err != nil {
+		t.Fatalf("newNovaClient: %v", err)
+	}
+	ok2, fail2, det2 := deleteItemsSmart(context.Background(), c2, []string{"ok1", "bad1"}, nil, 1)
+	if len(ok2) != 1 || ok2[0] != "ok1" || len(fail2) != 1 || fail2[0] != "bad1" {
+		t.Fatalf("unexpected fallback result: ok=%v fail=%v", ok2, fail2)
+	}
+	if len(det2) != 1 || det2[0].ItemID != "bad1" || !strings.Contains(det2[0].Error, "500") {
+		t.Fatalf("unexpected failure detail: %+v", det2)
+	}
+
+	// 3. 批量返回 403 鉴权/权限错误时直接快速失败，不应降级逐条打爆宿主
+	var authCalls int
+	srvAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authCalls++
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srvAuth.Close()
+
+	c3, err := newNovaClient(srvAuth.URL, "test-key")
+	if err != nil {
+		t.Fatalf("newNovaClient: %v", err)
+	}
+	ok3, fail3, det3 := deleteItemsSmart(context.Background(), c3, []string{"x1", "x2", "x3"}, nil, 1)
+	if len(ok3) != 0 || len(fail3) != 3 || len(det3) != 3 {
+		t.Fatalf("unexpected 403 result: ok=%v fail=%v det=%v", ok3, fail3, det3)
+	}
+	if authCalls != 1 {
+		t.Fatalf("expected 403 batch to fail fast with 1 host call, got %d", authCalls)
+	}
+}
+
+func TestDeleteInfo_BatchAndGracefulDowngrade(t *testing.T) {
+	// 1. 0.17.79 正常返回
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/emby/Items/DeleteInfo" && r.URL.Query().Get("Ids") == "id1,id2" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PathsToDelete": []string{"/media/a.mkv", "/media/b.mkv"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c, err := newNovaClient(srv.URL, "test-key")
+	if err != nil {
+		t.Fatalf("newNovaClient: %v", err)
+	}
+	info, err := c.DeleteInfo(context.Background(), []string{"id1", "id2"})
+	if err != nil {
+		t.Fatalf("DeleteInfo error: %v", err)
+	}
+	if !info.Supported || len(info.PathsToDelete) != 2 {
+		t.Fatalf("unexpected DeleteInfo: %+v", info)
+	}
+
+	// 2. 低版本 404 优雅降级
+	srvOld := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvOld.Close()
+
+	cOld, _ := newNovaClient(srvOld.URL, "test-key")
+	if _, err := cOld.DeleteInfo(context.Background(), []string{"id1"}); err != errDeleteInfoNotSupported {
+		t.Fatalf("expected errDeleteInfoNotSupported, got %v", err)
+	}
+}
