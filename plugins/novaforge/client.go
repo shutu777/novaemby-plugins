@@ -671,10 +671,11 @@ func (q ProbeFailuresQuery) values(includePath *bool) (url.Values, error) {
 	return v, nil
 }
 
-// ProbeFailuresResult 透传宿主的 items 与可选 next 游标，保持对宿主字段演进的兼容性。
+// ProbeFailuresResult 透传宿主的 items、可选 next 游标与可选 total 总数，保持对宿主字段演进的兼容性。
 type ProbeFailuresResult struct {
 	Items []map[string]any `json:"items"`
 	Next  string           `json:"next,omitempty"`
+	Total *int             `json:"total,omitempty"`
 }
 
 // ProbeFailures 查询宿主探测失败明细（NovaEmby 0.17.75 起，插件开发教程 5.2 节）。
@@ -684,8 +685,10 @@ func (c *novaClient) ProbeFailures(ctx context.Context, q ProbeFailuresQuery) (*
 		return nil, err
 	}
 	var raw struct {
-		Items []map[string]any `json:"items"`
-		Next  any              `json:"next"`
+		Items      []map[string]any `json:"items"`
+		Next       any              `json:"next"`
+		Total      *int             `json:"total"`
+		TotalCount *int             `json:"totalCount"`
 	}
 	if err := c.getJSON(ctx, "/api/v1/admin/metadata/probe/failures?"+vals.Encode(), &raw); err != nil {
 		if isProbeUnsupportedStatus(err) {
@@ -704,9 +707,14 @@ func (c *novaClient) ProbeFailures(ctx context.Context, q ProbeFailuresQuery) (*
 	case float64:
 		nextStr = fmt.Sprintf("%.0f", nv)
 	}
+	total := raw.Total
+	if total == nil {
+		total = raw.TotalCount
+	}
 	return &ProbeFailuresResult{
 		Items: items,
 		Next:  nextStr,
+		Total: total,
 	}, nil
 }
 

@@ -46,6 +46,16 @@
       reqSeq: 0,
       selected: new Map(),
       data: null,
+      summary: {
+        status: "idle", // idle | loading | ready | unsupported | error
+        total: 0,
+        strm: 0,
+        file: 0,
+        hasMore: false,
+        exactBreakdown: false,
+        error: "",
+        reqSeq: 0,
+      },
     },
     testConn: null,
     libraries: null,
@@ -199,7 +209,22 @@
     renderChrome(boot);
     renderSyncBanner(boot.sync);
     if (boot.sync && boot.sync.running) startSyncPolling();
+    if (force || state.probe.summary.status === "idle") {
+      loadProbeSummary(Boolean(force));
+    }
     return boot;
+  }
+
+  function renderProbeBadge() {
+    const bp = $("badgeProbe");
+    if (!bp) return;
+    const pb = state.probe.summary;
+    if (!pb || pb.status !== "ready" || pb.total <= 0) {
+      bp.hidden = true;
+      return;
+    }
+    bp.textContent = (pb.total > 999 || pb.hasMore) ? "999+" : String(pb.total);
+    bp.hidden = false;
   }
 
   function renderChrome(boot) {
@@ -220,6 +245,8 @@
     const bd = $("badgeDup");
     bd.textContent = dc > 999 ? "999+" : String(dc);
     bd.hidden = dc === 0;
+
+    renderProbeBadge();
   }
 
   const VALID_VIEWS = new Set(["overview", "scrape", "duplicates", "probe", "settings"]);
@@ -377,44 +404,144 @@
 
   // ───── 视图 1：Bento 总览 ─────
 
+  function computeHealthSummary({ total, movies, series, episodes, anomalyTotal, missingPoster, dupGroups, dupDeletable, probeSummary }) {
+    const probeReady = probeSummary && probeSummary.status === "ready";
+    const probeFailed = probeReady ? C.num(probeSummary.total) : 0;
+    const probeHasMore = Boolean(probeReady && probeSummary.hasMore);
+
+    if (total === 0 && probeFailed === 0) {
+      return {
+        score: 100,
+        label: "尚未巡检",
+        headline: "准备开始首次媒体库质量巡检",
+        desc: "点击右上角「全量巡检」，NovaForge 将通过回环接口流式建立本地索引并检测刮削异常与重复版本。",
+      };
+    }
+
+    if (anomalyTotal === 0 && dupDeletable === 0 && probeFailed === 0) {
+      return {
+        score: 100,
+        label: "状态极佳",
+        headline: "媒体库整洁有序，未发现异常或冗余",
+        desc: `已索引 ${C.formatCount(total)} 条媒体，所有电影与剧集均拥有完整封面与外部 ID，且无重复版本与探测失败。`,
+      };
+    }
+
+    // 刮削与重复的基准采用电影+剧集总量，避免被海量单集稀释；探测失败采用可播放条目总量。
+    const catalogBase = Math.max(1, movies + series > 0 ? movies + series : total);
+    const playableBase = Math.max(1, movies + episodes > 0 ? movies + episodes : total);
+
+    // 刮削异常扣分（最高 40 分）：绝对量对数平滑 + 比例惩罚
+    const scrapePenalty = anomalyTotal > 0
+      ? Math.min(40, Math.min(25, Math.log1p(anomalyTotal) * 4.5) + Math.min(20, (anomalyTotal / catalogBase) * 300))
+      : 0;
+
+    // 探测失败扣分（最高 40 分）：直接影响可播放性，权重最高
+    const probeAbs = probeHasMore ? 28 : Math.min(28, Math.log1p(probeFailed) * 5.2);
+    const probePenalty = probeFailed > 0
+      ? Math.min(40, probeAbs + Math.min(18, (probeFailed / playableBase) * 400))
+      : 0;
+
+    // 重复媒体扣分（最高 30 分）：按组数与可精简条数综合评估
+    const dupEffective = Math.max(dupGroups, Math.round(dupDeletable * 0.7));
+    const dupPenalty = dupEffective > 0
+      ? Math.min(30, Math.min(18, Math.log1p(dupEffective) * 3.0) + Math.min(15, (dupEffective / catalogBase) * 200))
+      : 0;
+
+    const rawScore = Math.round(100 - Math.min(100, scrapePenalty + probePenalty + dupPenalty));
+    // 只要存在任一异常，最高不超过 99 分
+    const score = Math.max(0, Math.min(99, rawScore));
+
+    const parts = [];
+    if (anomalyTotal > 0) parts.push(`${C.formatCount(anomalyTotal)} 处刮削异常`);
+    if (probeFailed > 0) parts.push(`${C.formatCount(probeFailed)}${probeHasMore ? "+" : ""} 条探测失败`);
+    if (dupGroups > 0) parts.push(`${C.formatCount(dupGroups)} 组重复媒体`);
+    const summaryText = parts.join("、");
+
+    const advice = [];
+    if (probeFailed > 0) advice.push("优先排查失效 STRM 或损坏文件");
+    if (missingPoster > 0) advice.push(`补全 ${C.formatCount(missingPoster)} 个缺失封面`);
+    else if (anomalyTotal > 0) advice.push("修复缺失外部 ID 的刮削条目");
+    if (dupDeletable > 0) advice.push(`精简 ${C.formatCount(dupDeletable)} 个冗余版本`);
+
+    if (score >= 85) {
+      return {
+        score,
+        label: "整体良好",
+        headline: `发现 ${summaryText}`,
+        desc: `建议${advice.join("，")}。`,
+      };
+    }
+    if (score >= 65) {
+      return {
+        score,
+        label: "有待优化",
+        headline: `检测到 ${summaryText}`,
+        desc: `问题已影响媒体库观感或可用性，建议${advice.join("，")}。`,
+      };
+    }
+    return {
+      score,
+      label: "建议治理",
+      headline: `媒体库存在较多异常：${summaryText}`,
+      desc: `建议立即分批处理，${advice.join("，")}。`,
+    };
+  }
+
   function renderOverview() {
     const b = state.boot;
     const cfg = b.config || {};
     const cache = b.cache || {};
     const sc = b.scrapeSummary || {};
     const dup = state.dup.mode === "dual" ? (b.dupDual || {}) : (b.dupSingle || {});
+    const pb = state.probe.summary;
     const libs = cache.libraries || [];
     const total = C.num(cache.totalItems);
     const movies = C.num(cache.movieCount);
     const series = C.num(cache.seriesCount);
     const episodes = C.num(cache.episodeCount);
     const anomalyTotal = C.num(sc.total);
+    const dupGroups = C.num(dup.totalGroups);
     const dupDeletable = C.num(dup.deletableCount);
 
-    let healthScore = 100;
-    let healthLabel = "尚未巡检";
-    let healthHeadline = "准备开始首次媒体库质量巡检";
-    let healthDesc = "点击右上角「全量巡检」，NovaForge 将通过回环接口流式建立本地索引并检测刮削异常与重复版本。";
-    if (total > 0) {
-      const denom = Math.max(1, movies + series + episodes);
-      const issueRatio = (anomalyTotal * 3 + dupDeletable) / denom;
-      healthScore = Math.max(0, Math.min(100, Math.round(100 - Math.min(100, issueRatio * 100 * 8))));
-      if (anomalyTotal === 0 && dupDeletable === 0) {
-        healthScore = 100;
-        healthLabel = "状态极佳";
-        healthHeadline = "媒体库整洁有序，未发现异常或冗余";
-        healthDesc = `已索引 ${C.formatCount(total)} 条媒体，所有电影与剧集均拥有完整封面与外部 ID，且无重复版本。`;
-      } else if (healthScore >= 85) {
-        healthLabel = "整体良好";
-        healthHeadline = `发现 ${C.formatCount(anomalyTotal)} 处刮削异常与 ${C.formatCount(dup.totalGroups)} 组重复`;
-        const reclaimDesc = C.num(dup.reclaimableBytes) > 0
-          ? `并预览清理约 ${C.formatSize(dup.reclaimableBytes)} 冗余空间`
-          : `并预览清理 ${C.formatCount(dupDeletable)} 个冗余版本`;
-        healthDesc = `建议优先补全 ${C.formatCount(sc.missingPoster)} 个缺失封面，${reclaimDesc}。`;
+    const health = computeHealthSummary({
+      total,
+      movies,
+      series,
+      episodes,
+      anomalyTotal,
+      missingPoster: C.num(sc.missingPoster),
+      dupGroups,
+      dupDeletable,
+      probeSummary: pb,
+    });
+    const healthScore = health.score;
+    const healthLabel = health.label;
+    const healthHeadline = health.headline;
+    const healthDesc = health.desc;
+
+    let probeTone = "tone-emerald";
+    let probeVal = "0";
+    let probeFoot = "STRM 0 · 本地文件 0";
+    if (pb.status === "idle" || pb.status === "loading") {
+      probeTone = "tone-accent";
+      probeVal = "…";
+      probeFoot = "正在读取宿主探测状态…";
+    } else if (pb.status === "unsupported") {
+      probeTone = "tone-accent";
+      probeVal = "—";
+      probeFoot = "需 NovaEmby 0.17.75+";
+    } else if (pb.status === "error") {
+      probeTone = "tone-amber";
+      probeVal = "—";
+      probeFoot = "读取失败，点击前往排查";
+    } else {
+      probeTone = pb.total > 0 ? "tone-rose" : "tone-emerald";
+      probeVal = `${C.formatCount(pb.total)}${pb.hasMore ? "+" : ""}`;
+      if (pb.exactBreakdown) {
+        probeFoot = `STRM ${C.formatCount(pb.strm)} · 本地文件 ${C.formatCount(pb.file)}${pb.hasMore ? "（前 5,000 条）" : ""}`;
       } else {
-        healthLabel = "建议治理";
-        healthHeadline = `媒体库有 ${C.formatCount(anomalyTotal + dupDeletable)} 项待处理问题`;
-        healthDesc = `包含 ${C.formatCount(anomalyTotal)} 条刮削异常与 ${C.formatCount(dupDeletable)} 个可清理重复版本，可一键分批修复。`;
+        probeFoot = "当前失败条目 · 点击排查明细";
       }
     }
 
@@ -490,6 +617,7 @@
             <div class="health-actions">
               <button type="button" class="btn btn-primary" data-goto="scrape">${C.icon("alert", 14)}<span>处理刮削异常</span></button>
               <button type="button" class="btn" data-goto="duplicates">${C.icon("copy", 14)}<span>治理重复媒体</span></button>
+              <button type="button" class="btn" data-goto="probe">${C.icon("activity", 14)}<span>排查探测失败</span></button>
             </div>
           </div>
         </section>
@@ -510,10 +638,10 @@
             <div class="metric-val tabular">${C.formatCount(dup.totalGroups)}</div>
             <div class="metric-foot">涉及 ${C.formatCount(dup.totalItems)} 条 · 可精简 ${C.formatCount(dupDeletable)} 条</div>
           </div>
-          <div class="metric-tile is-clickable" data-goto="duplicates">
-            <div class="metric-top"><span>预计可释放空间</span><span class="metric-ico tone-emerald">${C.icon("harddrive", 16)}</span></div>
-            <div class="metric-val tabular">${C.esc(C.formatSize(dup.reclaimableBytes))}</div>
-            <div class="metric-foot">每组保留体积最大版本</div>
+          <div class="metric-tile is-clickable" data-goto="probe">
+            <div class="metric-top"><span>探测失败条目</span><span class="metric-ico ${probeTone}">${C.icon("activity", 16)}</span></div>
+            <div class="metric-val tabular">${C.esc(probeVal)}</div>
+            <div class="metric-foot">${C.esc(probeFoot)}</div>
           </div>
         </div>
       </div>
@@ -1292,24 +1420,124 @@
     return n > 0 ? Math.round(n) : 0;
   }
 
+  function extractProbeTotal(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    for (const k of ["total", "totalCount", "total_count"]) {
+      const v = obj[k];
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) return Math.round(v);
+    }
+    return null;
+  }
+
   async function loadProbeFailures(qs) {
     const direct = await fetchHostAdminJSON(`/api/v1/admin/metadata/probe/failures?${qs.toString()}`);
     if (direct.ok && direct.data && typeof direct.data === "object") {
       state.probe.useProxy = false;
       const items = Array.isArray(direct.data.items) ? direct.data.items : [];
       const next = direct.data.next != null ? String(direct.data.next) : "";
-      return { supported: true, items, next };
+      const total = extractProbeTotal(direct.data);
+      return { supported: true, items, next, total };
     }
     if (direct.status === 404 || direct.status === 501) {
       state.probe.useProxy = false;
-      return { supported: false, items: [], next: "" };
+      return { supported: false, items: [], next: "", total: null };
     }
     if (direct.status === 401 || direct.status === 403) {
       const proxied = await C.api(`./api/probe-failures?${qs.toString()}`);
       state.probe.useProxy = true;
-      return proxied;
+      return {
+        supported: proxied.supported !== false,
+        items: Array.isArray(proxied.items) ? proxied.items : [],
+        next: proxied.next != null ? String(proxied.next) : "",
+        total: extractProbeTotal(proxied),
+      };
     }
     throw new Error(direct.message);
+  }
+
+  async function loadProbeSummary(force) {
+    const pb = state.probe.summary;
+    if (!force && (pb.status === "loading" || pb.status === "ready" || pb.status === "unsupported")) {
+      return pb;
+    }
+    const seq = ++pb.reqSeq;
+    pb.status = "loading";
+    pb.error = "";
+    if (state.view === "overview" && state.boot) renderOverview();
+
+    try {
+      let after = "";
+      let total = 0;
+      let strm = 0;
+      let file = 0;
+      let hasMore = false;
+      let exactBreakdown = true;
+      const maxPages = 25;
+
+      for (let page = 0; page < maxPages; page++) {
+        const qs = new URLSearchParams({ scope: "current", limit: "200" });
+        if (after) qs.set("after", after);
+        const res = await loadProbeFailures(qs);
+        if (seq !== pb.reqSeq) return pb;
+
+        if (!res.supported) {
+          pb.status = "unsupported";
+          pb.total = 0;
+          pb.strm = 0;
+          pb.file = 0;
+          pb.hasMore = false;
+          pb.exactBreakdown = false;
+          renderProbeBadge();
+          if (state.view === "overview" && state.boot) renderOverview();
+          return pb;
+        }
+
+        const items = Array.isArray(res.items) ? res.items : [];
+        for (const raw of items) {
+          const kind = pickField(raw, ["kind", "sourceKind", "source_kind", "mediaKind"]).toLowerCase();
+          if (kind === "strm") strm++;
+          else if (kind === "file") file++;
+        }
+        total += items.length;
+
+        // 若宿主直接提供总数字段且仍有下一页，直接使用宿主总数避免多余翻页
+        if (page === 0 && res.total !== null && res.next) {
+          total = Math.max(total, res.total);
+          exactBreakdown = false;
+          hasMore = false;
+          break;
+        }
+
+        if (!res.next || items.length === 0) {
+          if (page === 0 && res.total !== null && res.total > total) {
+            total = res.total;
+            exactBreakdown = false;
+          }
+          break;
+        }
+        if (page === maxPages - 1) {
+          hasMore = true;
+          break;
+        }
+        after = res.next;
+      }
+
+      if (seq !== pb.reqSeq) return pb;
+      pb.status = "ready";
+      pb.total = total;
+      pb.strm = strm;
+      pb.file = file;
+      pb.hasMore = hasMore;
+      pb.exactBreakdown = exactBreakdown;
+    } catch (err) {
+      if (seq !== pb.reqSeq) return pb;
+      pb.status = "error";
+      pb.error = err && err.message ? err.message : "读取失败";
+    }
+
+    renderProbeBadge();
+    if (state.view === "overview" && state.boot) renderOverview();
+    return pb;
   }
 
   async function loadProbeSettings() {

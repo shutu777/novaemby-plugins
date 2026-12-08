@@ -820,11 +820,15 @@ func (a *application) probeFailuresAPI(_ *sdk.Host, r *sdk.Request) *sdk.Respons
 		}
 		return fail(http.StatusBadGateway, err.Error())
 	}
-	return sdk.JSON(http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"supported": true,
 		"items":     res.Items,
 		"next":      res.Next,
-	})
+	}
+	if res.Total != nil {
+		payload["total"] = *res.Total
+	}
+	return sdk.JSON(http.StatusOK, payload)
 }
 
 // exportProbeFailuresAPI 导出探测失败 CSV（透传宿主筛选；仅显式 includePath=true 才包含容器路径）。
