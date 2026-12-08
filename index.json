@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.2.1",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.2.1/novaforge-1.2.1.zip",
+          "sha256": "0098854b23f6ef5d303d1e3a28fc5ad0362b2b28d6d46703fb6c03e22cb4f538",
+          "size": 8790563,
+          "changelog": "## v1.2.1\n\n### 优化：总览接入探测失败数量统计并重构健康度打分\n\n- **总览卡片替换**：将总览页「预计可释放空间」卡片替换为「探测失败条目」，实时展示当前探测失败总数与 `STRM / 本地文件` 分类计数，点击直达「探测失败」巡检页；顶部导航栏同步新增探测失败计数角标，健康驾驶舱新增「排查探测失败」快捷入口。\n- **重构健康度评分模型**：将刮削异常、探测失败与重复媒体三个维度独立纳入评分，采用「绝对量对数平滑 + 合理基准比例」双因子扣分（刮削与重复基准仅按电影与剧集统计，不再被海量单集稀释），彻底解决大媒体库存在大量问题仍显示 99 分的虚高现象。\n- **兼容性增强**：探测失败接口优先读取宿主返回的 `total` / `totalCount` 字段，未提供时自动游标分页统计（支持同源直连与代理回退），低版本宿主（`\u003c 0.17.75`）优雅降级。",
+          "releasedAt": 1796701952
+        },
+        {
           "version": "1.2.0",
           "protocol": 1,
           "minServerVersion": "0.17.73",
