@@ -206,7 +206,31 @@
   async function copyText(text, label) {
     if (!text) return;
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast(`已复制：${label || text}`);
+          return;
+        } catch {
+          // 降级到 execCommand（例如 iframe 未授权 clipboard-write 时）
+        }
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "0";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        if (!document.execCommand("copy")) throw new Error("execCommand copy failed");
+      } finally {
+        document.body.removeChild(ta);
+      }
       toast(`已复制：${label || text}`);
     } catch {
       toast("浏览器拒绝写入剪贴板");
