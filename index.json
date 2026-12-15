@@ -10,6 +10,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.2.3",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.2.3/novaforge-1.2.3.zip",
+          "sha256": "453ec501675c3d057147b9ac77c6fd136f3d1d1dfc6a1f9fb52a7917a18ecbfd",
+          "size": 8808389,
+          "changelog": "## v1.2.3\n\n### 修复：适配 HTTP 局域网与受限 iframe 环境的点击复制功能\n\n- **HTTP 非安全上下文剪贴板降级**：修复通过普通 HTTP + 局域网 IP 访问 NovaForge 时，点击刮削异常、重复媒体或探测失败列表中的名称、路径与错误详情触发 `navigator.clipboard` 不可用、弹出“浏览器拒绝写入剪贴板”的问题。\n- **受限 iframe 兜底与交互优化**：优先使用 `navigator.clipboard.writeText`，在非安全上下文或被 iframe 权限策略拦截时自动降级至只读隐藏 `\u003ctextarea\u003e` + `document.execCommand(\"copy\")`，避免页面滚动跳动与移动端拉起软键盘，并在 `finally` 中回收临时节点。",
+          "releasedAt": 1797346526
+        },
+        {
           "version": "1.2.2",
           "protocol": 1,
           "minServerVersion": "0.17.73",
