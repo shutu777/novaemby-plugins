@@ -257,6 +257,20 @@
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
         {
+          "version": "1.0.4",
+          "protocol": 1,
+          "minServerVersion": "0.17.7",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/playback-reporting-v1.0.4/playback-reporting-1.0.4.zip",
+          "sha256": "0ee428dc4e297f92a55d2d4c7567d30461b3bff8338f4e82b14a3ece8b8ad2fd",
+          "size": 8778895,
+          "changelog": "🩺 修复：`HourlyReport`、`BreakdownReport`、`MoviesReport`、`TvShowsReport` 以及管理端按用户筛选接口接入对外 `User.Id` 自动映射（`resolveUserID`），修复带宿主对外 ID 查询返回 0 条的问题\n🔄 修复：修改 `serverApiKey` / `serverUrl` 或收到用户变更事件（`user.created` / `user.updated` / `user.deleted`）时同步清空内存中的用户 ID 映射缓存，避免改名或改配置后残留脏映射\n⚡ 优化：宿主 `/Users` 回环查询增加并发合并（防重），避免 RT 等外部工具批量并发查询时瞬间重复请求宿主\n🛠️ 修复：`Users()` 查询异常分支补齐 `rows.Close()`，消除单连接 SQLite 下的潜在连接泄漏\n📦 同步 NovaEmby 0.18.1（教程 v1.28）最新 Go SDK：增加 64 上限 HTTP 排队与请求取消保护，提升批量接口查询稳定性",
+          "releasedAt": 1797782394
+        },
+        {
           "version": "1.0.3",
           "protocol": 1,
           "minServerVersion": "0.17.7",
