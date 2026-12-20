@@ -306,21 +306,22 @@ func run(p *Plugin, in io.Reader, out io.Writer) int {
 	c := newConn(out)
 	h := &Host{conn: c, config: Config{}}
 	rt := &runtime{p: p, h: h, c: c, cancels: map[string]context.CancelFunc{}, events: make(chan Event, 1024),
-		httpSem: make(chan struct{}, 16)}
+		httpSem: make(chan struct{}, 16), httpQueue: make(chan struct{}, 64)}
 	go rt.eventLoop()
 	return rt.readLoop(in)
 }
 
 type runtime struct {
-	p       *Plugin
-	h       *Host
-	c       *conn
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
-	events  chan Event
-	httpSem chan struct{}
-	inited  atomic.Bool
-	stopped atomic.Bool
+	p         *Plugin
+	h         *Host
+	c         *conn
+	mu        sync.Mutex
+	cancels   map[string]context.CancelFunc
+	events    chan Event
+	httpSem   chan struct{}
+	httpQueue chan struct{}
+	inited    atomic.Bool
+	stopped   atomic.Bool
 }
 
 func (rt *runtime) readLoop(in io.Reader) int {
@@ -505,8 +506,15 @@ func (rt *runtime) handleHTTP(m message) {
 		rt.c.reply(m.ID, encodeResponse(Text(http.StatusNotFound, "Not found.")), nil)
 		return
 	}
+	select {
+	case rt.httpQueue <- struct{}{}:
+	default:
+		rt.c.reply(m.ID, encodeResponse(Text(http.StatusServiceUnavailable, "Plugin busy.")), nil)
+		return
+	}
 	body, err := base64.StdEncoding.DecodeString(p.Body)
 	if err != nil {
+		<-rt.httpQueue
 		rt.c.reply(m.ID, nil, &RPCError{Code: -32602, Message: "请求体不正确"})
 		return
 	}
@@ -524,14 +532,20 @@ func (rt *runtime) handleHTTP(m message) {
 		req.Header = http.Header{}
 	}
 	go func() {
-		rt.httpSem <- struct{}{}
 		defer func() {
-			<-rt.httpSem
+			<-rt.httpQueue
 			cancel()
 			rt.mu.Lock()
 			delete(rt.cancels, idKey)
 			rt.mu.Unlock()
 		}()
+		select {
+		case rt.httpSem <- struct{}{}:
+		case <-ctx.Done():
+			rt.c.reply(m.ID, encodeResponse(Text(http.StatusServiceUnavailable, "Request cancelled.")), nil)
+			return
+		}
+		defer func() { <-rt.httpSem }()
 		var resp *Response
 		err := safeErr(func() error { resp = handler(rt.h, req); return nil })
 		if err != nil {

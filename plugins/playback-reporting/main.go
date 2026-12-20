@@ -20,10 +20,11 @@ type application struct {
 
 	// 用户 ID 解析缓存：外部对外的 Emby User.Id 与 nova 账号主键可能不同，
 	// 见 resolve.go。
-	userMu   sync.Mutex
-	users    userCache
-	hostKey  string
-	hostBase string
+	userMu      sync.Mutex
+	hostFetchMu sync.Mutex
+	users       userCache
+	hostKey     string
+	hostBase    string
 }
 
 func validateConfig(c sdk.Config) error {
@@ -77,6 +78,7 @@ func main() {
 			}
 			a.store = store
 			a.engine = newEngine(store, a.clk, h, h.Config(), a.backupDir)
+			a.engine.onUserChange = a.invalidateUserCache
 
 			// 启动时按配置做一次轻量清理，避免长时间停机后数据文件无限增长。
 			if removed, err := store.Cleanup(int(cfgInt(h.Config(), "retentionDays", 365)), int(cfgInt(h.Config(), "maxRows", defaultLimit)), a.clk.now()); err != nil {

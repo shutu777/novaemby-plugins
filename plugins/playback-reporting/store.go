@@ -410,6 +410,7 @@ func (s *Store) Users() ([]directoryUser, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer extra.Close()
 	seen := map[string]bool{}
 	for _, u := range out {
 		seen[u.ID] = true
@@ -427,10 +428,8 @@ func (s *Store) Users() ([]directoryUser, error) {
 		out = append(out, u)
 	}
 	if err := extra.Err(); err != nil {
-		extra.Close()
 		return nil, err
 	}
-	extra.Close()
 	return out, nil
 }
 

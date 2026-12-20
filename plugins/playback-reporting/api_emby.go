@@ -181,7 +181,8 @@ func (a *application) embyHourly(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	if err != nil {
 		return badRequest(err)
 	}
-	report, err := a.store.HourlyUsage(r.Query.Get("user_id"), embyDays(queryDays(r.Query, 0)), end, splitList(r.Query.Get("filter")), a.minSeconds())
+	userID := a.resolveUserID(h, r.Query.Get("user_id"))
+	report, err := a.store.HourlyUsage(userID, embyDays(queryDays(r.Query, 0)), end, splitList(r.Query.Get("filter")), a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -203,7 +204,8 @@ func (a *application) embyBreakdown(h *sdk.Host, r *sdk.Request) *sdk.Response {
 		return badRequest(err)
 	}
 	kind := param(r, "BreakdownType")
-	rows, err := a.store.Breakdown(kind, r.Query.Get("user_id"), embyDays(queryDays(r.Query, 0)), end, a.minSeconds())
+	userID := a.resolveUserID(h, r.Query.Get("user_id"))
+	rows, err := a.store.Breakdown(kind, userID, embyDays(queryDays(r.Query, 0)), end, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -214,19 +216,20 @@ func (a *application) embyBreakdown(h *sdk.Host, r *sdk.Request) *sdk.Response {
 // ───── Movies / TV Shows ─────
 
 func (a *application) embyTvShows(h *sdk.Host, r *sdk.Request) *sdk.Response {
-	return a.titleReport(r, "Episode")
+	return a.titleReport(h, r, "Episode")
 }
 
 func (a *application) embyMovies(h *sdk.Host, r *sdk.Request) *sdk.Response {
-	return a.titleReport(r, "Movie")
+	return a.titleReport(h, r, "Movie")
 }
 
-func (a *application) titleReport(r *sdk.Request, itemType string) *sdk.Response {
+func (a *application) titleReport(h *sdk.Host, r *sdk.Request, itemType string) *sdk.Response {
 	end, err := a.endDate(r.Query)
 	if err != nil {
 		return badRequest(err)
 	}
-	rows, err := a.store.TitleReport(itemType, r.Query.Get("user_id"), embyDays(queryDays(r.Query, 0)), end, a.minSeconds())
+	userID := a.resolveUserID(h, r.Query.Get("user_id"))
+	rows, err := a.store.TitleReport(itemType, userID, embyDays(queryDays(r.Query, 0)), end, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}

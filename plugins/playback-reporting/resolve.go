@@ -143,7 +143,19 @@ func (a *application) hostUserName(id string) (string, bool) {
 }
 
 // hostUsers 取宿主用户表（对外 ID → 用户名），成功结果缓存 5 分钟；失败不清空旧值。
+// 通过 hostFetchMu 串行化缓存未命中时的回环请求，避免批量并发查询瞬间重复打宿主 /Users。
 func (a *application) hostUsers() (map[string]string, error) {
+	a.userMu.Lock()
+	if len(a.users.hostUsers) > 0 && time.Since(a.users.fetched) < hostUsersCacheTTL {
+		users := a.users.hostUsers
+		a.userMu.Unlock()
+		return users, nil
+	}
+	a.userMu.Unlock()
+
+	a.hostFetchMu.Lock()
+	defer a.hostFetchMu.Unlock()
+
 	key, base := a.hostAccess()
 	a.userMu.Lock()
 	if len(a.users.hostUsers) > 0 && time.Since(a.users.fetched) < hostUsersCacheTTL {
@@ -176,13 +188,27 @@ func (a *application) hostAccess() (key, base string) {
 	return key, base
 }
 
-// setHostAccess 在 OnInit / OnConfigure 时把宿主访问参数收进来；参数变化时丢掉缓存的用户表。
+// invalidateUserCache 清空内存中的用户 ID 映射与宿主用户表缓存。
+func (a *application) invalidateUserCache() {
+	if a == nil {
+		return
+	}
+	a.userMu.Lock()
+	a.users.resolved = nil
+	a.users.hostUsers = nil
+	a.users.fetched = time.Time{}
+	a.users.fetchErr = nil
+	a.userMu.Unlock()
+}
+
+// setHostAccess 在 OnInit / OnConfigure 时把宿主访问参数收进来；参数变化时丢掉缓存的用户表与映射缓存。
 func (a *application) setHostAccess(c sdk.Config) {
 	key := strings.TrimSpace(c.String("serverApiKey"))
 	base := strings.TrimRight(strings.TrimSpace(c.String("serverUrl")), "/")
 	a.userMu.Lock()
 	defer a.userMu.Unlock()
 	if key != a.hostKey || base != a.hostBase {
+		a.users.resolved = nil
 		a.users.hostUsers = nil
 		a.users.fetched = time.Time{}
 		a.users.fetchErr = nil

@@ -66,7 +66,7 @@ func (a *application) overviewAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 		return badRequest(err)
 	}
 	days := queryDays(r.Query, 30)
-	userID := r.Query.Get("user")
+	userID := a.resolveUserID(h, r.Query.Get("user"))
 	data, err := a.store.Overview(days, end, userID, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
@@ -103,7 +103,7 @@ func (a *application) overviewAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 
 func (a *application) activityAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	f := activityFilter{
-		UserID:   r.Query.Get("user"),
+		UserID:   a.resolveUserID(h, r.Query.Get("user")),
 		ItemType: r.Query.Get("type"),
 		Search:   strings.TrimSpace(r.Query.Get("q")),
 		Page:     atoiDefault(r.Query.Get("page"), 1),
@@ -234,6 +234,7 @@ func (a *application) userAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	if id == "" {
 		return fail(http.StatusBadRequest, "缺少用户 ID")
 	}
+	id = a.resolveUserID(h, id)
 	end, err := a.endDate(r.Query)
 	if err != nil {
 		return badRequest(err)
@@ -284,7 +285,8 @@ func (a *application) itemsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	days := queryDays(r.Query, 30)
 	kind := r.Query.Get("type")
 	search := strings.TrimSpace(r.Query.Get("q"))
-	rows, err := a.store.AggregateItems(days, end, r.Query.Get("user"), kind, search, 500, a.minSeconds())
+	userID := a.resolveUserID(h, r.Query.Get("user"))
+	rows, err := a.store.AggregateItems(days, end, userID, kind, search, 500, a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -349,7 +351,8 @@ func (a *application) hourlyAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 		return badRequest(err)
 	}
 	days := queryDays(r.Query, 30)
-	grid, err := a.store.HourlyUsage(r.Query.Get("user"), days, end, splitList(r.Query.Get("filter")), a.minSeconds())
+	userID := a.resolveUserID(h, r.Query.Get("user"))
+	grid, err := a.store.HourlyUsage(userID, days, end, splitList(r.Query.Get("filter")), a.minSeconds())
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -379,7 +382,8 @@ func (a *application) breakdownAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 	}
 	days := queryDays(r.Query, 30)
 	kind := first(r.Query.Get("type"), "ItemType")
-	rows, err := a.store.Breakdown(kind, r.Query.Get("user"), days, end, a.minSeconds())
+	userID := a.resolveUserID(h, r.Query.Get("user"))
+	rows, err := a.store.Breakdown(kind, userID, days, end, a.minSeconds())
 	if err != nil {
 		return badRequest(err)
 	}
@@ -459,7 +463,8 @@ func (a *application) clearAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 		}
 		before = t
 	}
-	removed, err := a.store.Clear(body.UserID, before)
+	userID := a.resolveUserID(h, body.UserID)
+	removed, err := a.store.Clear(userID, before)
 	if err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
@@ -483,14 +488,14 @@ func (a *application) deleteAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
 }
 
 func (a *application) excludeAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
-	return a.setExcluded(r, true)
+	return a.setExcluded(h, r, true)
 }
 
 func (a *application) includeAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
-	return a.setExcluded(r, false)
+	return a.setExcluded(h, r, false)
 }
 
-func (a *application) setExcluded(r *sdk.Request, excluded bool) *sdk.Response {
+func (a *application) setExcluded(h *sdk.Host, r *sdk.Request, excluded bool) *sdk.Response {
 	id := param(r, "id")
 	if decoded, err := url.PathUnescape(id); err == nil {
 		id = decoded
@@ -498,6 +503,7 @@ func (a *application) setExcluded(r *sdk.Request, excluded bool) *sdk.Response {
 	if id == "" {
 		return fail(http.StatusBadRequest, "缺少用户 ID")
 	}
+	id = a.resolveUserID(h, id)
 	if err := a.store.SetExcluded(id, excluded); err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}

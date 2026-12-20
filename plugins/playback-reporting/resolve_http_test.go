@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,5 +180,104 @@ func TestUserIDReportFlagsMismatch(t *testing.T) {
 	a.setHostAccess(sdk.Config{"serverApiKey": "k", "serverUrl": srv2.URL})
 	if report := a.userIDReport(nil); report["match"] != true {
 		t.Fatalf("应判定一致: %v", report)
+	}
+}
+
+func TestEmbyReportsAcceptExternalUserID(t *testing.T) {
+	a := testApp(t)
+	if err := a.store.UpsertUser("u-nova-1", "Alice", false); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	at, err := time.ParseInLocation(dateLayout, "2026-11-01 10:00:00", a.clk.zone)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	for _, act := range []*Activity{
+		{Date: at, UserID: "u-nova-1", ItemID: "m-1", ItemType: "Movie", ItemName: "Movie One", ClientName: "Infuse", PlayDuration: 1800, PauseDuration: 0},
+		{Date: at, UserID: "u-nova-1", ItemID: "e-1", ItemType: "Episode", ItemName: "Show - s01e01 - Ep1", ClientName: "Infuse", PlayDuration: 1200, PauseDuration: 0},
+	} {
+		if _, err := a.store.InsertActivity(act); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	srv := newHostStub(t, "k", `[{"Id":"ext-9f2","Name":"Alice"}]`, false)
+	a.setHostAccess(sdk.Config{"serverApiKey": "k", "serverUrl": srv.URL})
+
+	q := url.Values{"user_id": {"ext-9f2"}, "days": {"7"}, "end_date": {"2026-11-01"}}
+
+	moviesResp := a.embyMovies(nil, &sdk.Request{Query: q})
+	var movies []ranking
+	if err := json.Unmarshal(moviesResp.Body, &movies); err != nil || len(movies) != 1 {
+		t.Fatalf("MoviesReport 应返回 1 条，得到 len=%d err=%v body=%s", len(movies), err, moviesResp.Body)
+	}
+
+	tvResp := a.embyTvShows(nil, &sdk.Request{Query: q})
+	var shows []ranking
+	if err := json.Unmarshal(tvResp.Body, &shows); err != nil || len(shows) != 1 {
+		t.Fatalf("TvShowsReport 应返回 1 条，得到 len=%d err=%v body=%s", len(shows), err, tvResp.Body)
+	}
+
+	hourlyResp := a.embyHourly(nil, &sdk.Request{Query: q})
+	var hourly map[string]int64
+	if err := json.Unmarshal(hourlyResp.Body, &hourly); err != nil {
+		t.Fatalf("HourlyReport 解析失败: %v", err)
+	}
+	var sum int64
+	for _, v := range hourly {
+		sum += v
+	}
+	if sum != 3000 {
+		t.Fatalf("HourlyReport 总时长应为 3000，得到 %d", sum)
+	}
+
+	bdResp := a.embyBreakdown(nil, &sdk.Request{
+		Params: map[string]string{"BreakdownType": "ClientName"},
+		Query:  q,
+	})
+	var bd []ranking
+	if err := json.Unmarshal(bdResp.Body, &bd); err != nil || len(bd) != 1 || bd[0].Count != 2 {
+		t.Fatalf("BreakdownReport 应返回 1 组且 count=2，得到 %+v err=%v", bd, err)
+	}
+}
+
+func TestSetHostAccessAndInvalidateClearsResolvedCache(t *testing.T) {
+	a := testApp(t)
+	a.cacheUser("ext-1", "u-1")
+	a.setHostAccess(sdk.Config{"serverApiKey": "k1", "serverUrl": "http://127.0.0.1:8096"})
+	if got := a.cachedUser("ext-1"); got != "" {
+		t.Fatalf("变更宿主配置后应清空 resolved 缓存，得到 %q", got)
+	}
+	a.cacheUser("ext-2", "u-2")
+	a.invalidateUserCache()
+	if got := a.cachedUser("ext-2"); got != "" {
+		t.Fatalf("invalidateUserCache 应清空 resolved 缓存，得到 %q", got)
+	}
+}
+
+func TestHostUsersConcurrentSingleFetch(t *testing.T) {
+	a := testApp(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"Id":"ext-9f2","Name":"Alice"}]`))
+	}))
+	defer srv.Close()
+	a.setHostAccess(sdk.Config{"serverApiKey": "k", "serverUrl": srv.URL})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := a.hostUsers(); err != nil {
+				t.Errorf("hostUsers: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("并发拉取宿主用户表应合并为 1 次请求，实际 %d 次", got)
 	}
 }

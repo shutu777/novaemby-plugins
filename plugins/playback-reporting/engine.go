@@ -68,7 +68,8 @@ type engine struct {
 	cfgMu sync.RWMutex
 	cfg   sdk.Config
 
-	backupDir string
+	backupDir    string
+	onUserChange func()
 
 	events      atomic.Uint64
 	unsupported atomic.Uint64
@@ -188,6 +189,10 @@ func (e *engine) handleUser(ev sdk.Event) {
 	}
 	if err := e.store.UpsertUser(id, name, ev.Name == "user.deleted"); err != nil {
 		e.host.Warn("保存用户目录失败", "error", err.Error())
+		return
+	}
+	if e.onUserChange != nil {
+		e.onUserChange()
 	}
 }
 
