@@ -29,7 +29,7 @@ func fail(status int, message string) *sdk.Response {
 	return sdk.JSON(status, map[string]any{"error": message})
 }
 
-var uiViewPaths = []string{"/overview", "/scrape", "/duplicates", "/probe", "/settings"}
+var uiViewPaths = []string{"/overview", "/scrape", "/duplicates", "/probe", "/orphans", "/settings"}
 
 func (a *application) assetVersion() string {
 	a.mu.RLock()
@@ -109,6 +109,7 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"GET /novaforge/scrape":     func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/duplicates": func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/probe":      func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
+		"GET /novaforge/orphans":    func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/settings":   func(_ *sdk.Host, r *sdk.Request) *sdk.Response { return a.page(r) },
 		"GET /novaforge/app.js":     a.static("app.js", "text/javascript; charset=utf-8"),
 		"GET /novaforge/core.js":    a.static("core.js", "text/javascript; charset=utf-8"),
@@ -136,6 +137,10 @@ func (a *application) routes() map[string]sdk.HandlerFunc {
 		"GET /novaforge/api/probe-failures/settings":           a.ready(a.probeSettingsAPI),
 		"POST /novaforge/api/probe-failures/settings":          a.ready(a.saveProbeSettingsAPI),
 		"POST /novaforge/api/probe-failures/delete":            a.ready(a.deleteProbeFailuresAPI),
+		"POST /novaforge/api/analyze/orphan-files":             a.ready(a.analyzeOrphansAPI),
+		"GET /novaforge/api/orphan-files":                      a.ready(a.listOrphansAPI),
+		"POST /novaforge/api/orphan-files/delete":              a.ready(a.deleteOrphansAPI),
+		"GET /novaforge/api/orphan-files/export":               a.ready(a.exportOrphansAPI),
 		"POST /novaforge/api/cache/clear":                      a.ready(a.clearCacheAPI),
 	}
 
@@ -181,6 +186,7 @@ func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
 	}
 	dupSingle, _ := a.store.DuplicateSummary(2)
 	dupDual, _ := a.store.DuplicateSummary(3)
+	orphanSum, _ := a.store.OrphanSummary()
 	logs, _ := a.store.RecentScanLogs(15)
 
 	cfg := a.cfg()
@@ -199,23 +205,26 @@ func (a *application) bootstrapAPI(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
 		"timeZone": a.clk.zone.String(),
 		"now":      a.clk.nowStamp(),
 		"config": map[string]any{
-			"apiKeyConfigured":   strings.TrimSpace(cfg.String("serverApiKey")) != "",
-			"serverUrl":          serverURL,
-			"defaultVersionMode": prefs.DefaultVersionMode,
-			"crossLibraryDedup":  prefs.CrossLibraryDedup,
-			"autoAnalyzeOnScan":  prefs.AutoAnalyzeOnScan,
+			"apiKeyConfigured":        strings.TrimSpace(cfg.String("serverApiKey")) != "",
+			"serverUrl":               serverURL,
+			"defaultVersionMode":      prefs.DefaultVersionMode,
+			"crossLibraryDedup":       prefs.CrossLibraryDedup,
+			"autoAnalyzeOnScan":       prefs.AutoAnalyzeOnScan,
 			"deleteConcurrency":       prefs.DeleteConcurrency,
 			"excludedLibraries":       prefs.ExcludedLibraries,
 			"scrapeExcludedLibraries": prefs.ScrapeExcludedLibraries,
+			"orphanExcludedLibraries": prefs.OrphanExcludedLibraries,
 		},
 		"cache":          cacheStats,
 		"scrapeSummary":  anomalySum,
 		"dupSingle":      dupSingle,
 		"dupDual":        dupDual,
+		"orphanSummary":  orphanSum,
 		"sync":           a.syncMgr.snapshot(),
 		"logs":           logs,
 		"lastScrapeAt":   a.store.LastModuleTime("scrape_anomaly"),
 		"lastDupAt":      a.store.LastModuleTime("duplicate_media"),
+		"lastOrphanAt":   a.store.LastModuleTime("orphan_files"),
 	})
 }
 
@@ -327,6 +336,7 @@ func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response
 		DeleteConcurrency       int       `json:"deleteConcurrency"`
 		ExcludedLibraries       *[]string `json:"excludedLibraries"`
 		ScrapeExcludedLibraries *[]string `json:"scrapeExcludedLibraries"`
+		OrphanExcludedLibraries *[]string `json:"orphanExcludedLibraries"`
 	}
 	if err := json.Unmarshal(r.Body, &body); err != nil {
 		return fail(http.StatusBadRequest, "设置参数格式不正确")
@@ -346,11 +356,19 @@ func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response
 	if body.ScrapeExcludedLibraries != nil {
 		rawScrapeLibs = *body.ScrapeExcludedLibraries
 	}
+	rawOrphanLibs := cur.OrphanExcludedLibraries
+	if body.OrphanExcludedLibraries != nil {
+		rawOrphanLibs = *body.OrphanExcludedLibraries
+	}
 	cleanDupLibs, err := sanitizeExcludedLibraries(rawDupLibs)
 	if err != nil {
 		return fail(http.StatusBadRequest, err.Error())
 	}
 	cleanScrapeLibs, err := sanitizeExcludedLibraries(rawScrapeLibs)
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	cleanOrphanLibs, err := sanitizeExcludedLibraries(rawOrphanLibs)
 	if err != nil {
 		return fail(http.StatusBadRequest, err.Error())
 	}
@@ -361,6 +379,7 @@ func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response
 		DeleteConcurrency:       body.DeleteConcurrency,
 		ExcludedLibraries:       cleanDupLibs,
 		ScrapeExcludedLibraries: cleanScrapeLibs,
+		OrphanExcludedLibraries: cleanOrphanLibs,
 	}
 
 	if err := a.store.SavePrefs(req, a.clk.nowStamp()); err != nil {
@@ -370,7 +389,8 @@ func (a *application) saveSettingsAPI(h *sdk.Host, r *sdk.Request) *sdk.Response
 		h.Info("管理员在页面更新了 NovaForge 巡检设置", "user", r.User.Name,
 			"crossLibraryDedup", req.CrossLibraryDedup,
 			"excludedCount", len(cleanDupLibs),
-			"scrapeExcludedCount", len(cleanScrapeLibs))
+			"scrapeExcludedCount", len(cleanScrapeLibs),
+			"orphanExcludedCount", len(cleanOrphanLibs))
 	}
 	return sdk.JSON(http.StatusOK, map[string]any{
 		"saved": true,
@@ -1009,6 +1029,195 @@ func (a *application) deleteProbeFailuresAPI(h *sdk.Host, r *sdk.Request) *sdk.R
 		"failedItems":   failed,
 		"failedDetails": failedDetails,
 	})
+}
+
+func (a *application) analyzeOrphansAPI(h *sdk.Host, _ *sdk.Request) *sdk.Response {
+	if a.syncMgr.snapshot().Running {
+		return fail(http.StatusConflict, "已有巡检任务正在运行中，请稍候")
+	}
+	st, err := a.startBackgroundScan(h, "orphan")
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	return sdk.JSON(http.StatusAccepted, map[string]any{
+		"message": "STRM 残留文件极速直扫已启动",
+		"sync":    st,
+	})
+}
+
+func parseOrphanFilter(r *sdk.Request) orphanFilter {
+	cat := strings.ToLower(strings.TrimSpace(r.Query.Get("category")))
+	if cat != "nfo" && cat != "json" && cat != "image" {
+		cat = "all"
+	}
+	return orphanFilter{
+		Category: cat,
+		Library:  strings.TrimSpace(r.Query.Get("library")),
+		Search:   strings.TrimSpace(r.Query.Get("q")),
+		Page:     atoiDefault(r.Query.Get("page"), 1),
+		Size:     atoiDefault(r.Query.Get("size"), 50),
+	}
+}
+
+func (a *application) listOrphansAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	f := parseOrphanFilter(r)
+	items, total, filteredBytes, err := a.store.ListOrphanFiles(f)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "查询 STRM 残留文件列表失败")
+	}
+	sum, _ := a.store.OrphanSummary()
+	pages := 1
+	if total > 0 {
+		pages = int((total + int64(f.Size) - 1) / int64(f.Size))
+	}
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"items":         items,
+		"total":         total,
+		"filteredBytes": filteredBytes,
+		"page":          minInt(f.Page, pages),
+		"size":          f.Size,
+		"pages":         pages,
+		"summary":       sum,
+		"lastAnalyzed":  a.store.LastModuleTime("orphan_files"),
+	})
+}
+
+// deleteOrphansAPI 删除选中的或符合当前筛选条件的 STRM 残留附属文件。
+// 严格执行：管理员鉴权 + confirm:true + 数据库 ID 白名单 + 实时宿主媒体库路径范围核验 + 实时目录复核。
+func (a *application) deleteOrphansAPI(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	var req struct {
+		IDs       []int64 `json:"ids"`
+		DeleteAll bool    `json:"deleteAll"`
+		Category  string  `json:"category"`
+		Library   string  `json:"library"`
+		Search    string  `json:"q"`
+		Confirm   bool    `json:"confirm"`
+	}
+	if err := json.Unmarshal(r.Body, &req); err != nil {
+		return fail(http.StatusBadRequest, "请求参数格式不正确")
+	}
+	if !req.Confirm {
+		return fail(http.StatusBadRequest, "删除操作需要显式确认（confirm: true）")
+	}
+	if a.syncMgr.snapshot().Running {
+		return fail(http.StatusConflict, "巡检任务正在运行中，请稍后再执行清理")
+	}
+
+	client, err := a.novaClient()
+	if err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	vfCtx, vfCancel := context.WithTimeout(r.Context, 15*time.Second)
+	defer vfCancel()
+	folders, err := client.VirtualFolders(vfCtx)
+	if err != nil {
+		return fail(http.StatusBadGateway, "校验宿主媒体库挂载目录失败: "+err.Error())
+	}
+	allowedRoots := make([]string, 0)
+	for _, vf := range folders {
+		for _, loc := range vf.Locations {
+			if loc = strings.TrimSpace(loc); loc != "" {
+				allowedRoots = append(allowedRoots, loc)
+			}
+		}
+	}
+	if len(allowedRoots) == 0 {
+		return fail(http.StatusBadRequest, "未获取到任何 NovaEmby 媒体库物理目录，已中止删除")
+	}
+
+	var targets []OrphanFile
+	if req.DeleteAll {
+		cat := strings.ToLower(strings.TrimSpace(req.Category))
+		if cat != "nfo" && cat != "json" && cat != "image" {
+			cat = "all"
+		}
+		targets, err = a.store.CollectOrphanFiles(orphanFilter{
+			Category: cat,
+			Library:  strings.TrimSpace(req.Library),
+			Search:   strings.TrimSpace(req.Search),
+		}, 0)
+		if err != nil {
+			return fail(http.StatusInternalServerError, "读取待清理残留文件列表失败")
+		}
+	} else {
+		if len(req.IDs) == 0 {
+			return fail(http.StatusBadRequest, "请至少选择一个残留文件")
+		}
+		if len(req.IDs) > maxBatchItems {
+			return fail(http.StatusBadRequest, fmt.Sprintf("单次最多删除 %d 个残留文件", maxBatchItems))
+		}
+		seen := make(map[int64]struct{}, len(req.IDs))
+		cleanIDs := make([]int64, 0, len(req.IDs))
+		for _, id := range req.IDs {
+			if id <= 0 {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleanIDs = append(cleanIDs, id)
+		}
+		targets, err = a.store.FilterExistingOrphans(cleanIDs)
+		if err != nil {
+			return fail(http.StatusInternalServerError, "校验残留文件白名单失败")
+		}
+	}
+
+	if len(targets) == 0 {
+		return sdk.JSON(http.StatusOK, map[string]any{
+			"deletedCount":     0,
+			"skippedCount":     0,
+			"freedSize":        0,
+			"failedCount":      0,
+			"permissionDenied": false,
+			"failedDetails":    []OrphanDeleteFailure{},
+		})
+	}
+
+	delCtx, delCancel := context.WithTimeout(context.Background(), 260*time.Second)
+	defer delCancel()
+	outcome := deleteOrphanFilesSafely(delCtx, targets, allowedRoots)
+
+	toRemove := append(append([]int64{}, outcome.DeletedIDs...), outcome.SkippedIDs...)
+	if len(toRemove) > 0 {
+		_ = a.store.RemoveOrphanIDs(toRemove)
+	}
+	if h != nil && len(outcome.DeletedIDs) > 0 {
+		_ = h.Activity(r.Context, "NovaForge 清理 STRM 残留文件",
+			fmt.Sprintf("管理员 %s 清理 %d 个 STRM 残留附属文件（跳过 %d，失败 %d）",
+				r.User.Name, len(outcome.DeletedIDs), len(outcome.SkippedIDs), len(outcome.Failed)), "warn")
+	}
+
+	return sdk.JSON(http.StatusOK, map[string]any{
+		"deletedCount":     len(outcome.DeletedIDs),
+		"skippedCount":     len(outcome.SkippedIDs),
+		"freedSize":        outcome.FreedBytes,
+		"failedCount":      len(outcome.Failed),
+		"permissionDenied": outcome.PermissionDenied,
+		"failedDetails":    outcome.Failed,
+	})
+}
+
+// exportOrphansAPI 导出当前筛选条件下的残留文件 CSV 清单或 POSIX 清理脚本（.sh）。
+func (a *application) exportOrphansAPI(_ *sdk.Host, r *sdk.Request) *sdk.Response {
+	f := parseOrphanFilter(r)
+	format := strings.ToLower(strings.TrimSpace(r.Query.Get("format")))
+	items, err := a.store.CollectOrphanFiles(f, 0)
+	if err != nil {
+		return fail(http.StatusInternalServerError, "读取残留文件列表失败")
+	}
+	dateTag := a.clk.now().Format("20060102")
+	if format == "sh" || format == "script" {
+		body := formatOrphanShellScript(items, a.clk.nowStamp())
+		resp := sdk.Bytes(http.StatusOK, "text/x-shellscript; charset=utf-8", body)
+		resp.Header.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="novaforge-clean-orphans-%s.sh"`, dateTag))
+		return resp
+	}
+	body := formatOrphanCSV(items)
+	resp := sdk.Bytes(http.StatusOK, "text/csv; charset=utf-8", body)
+	resp.Header.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="novaforge-orphans-%s.csv"`, dateTag))
+	return resp
 }
 
 func sanitizeIDList(ids []string) []string {

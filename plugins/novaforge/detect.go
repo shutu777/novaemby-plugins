@@ -8,13 +8,17 @@ import (
 )
 
 var (
-	seasonFromPathRe           = regexp.MustCompile(`(?i)[/\\]Season\s+(\d+)[/\\]`)
+	seasonFromPathRe           = regexp.MustCompile(`(?i)[/\\][^/\\]*Season\s+(\d+)[/\\]`)
 	episodeFromFilenameRe      = regexp.MustCompile(`(?i)S\d+E(\d+)`)
 	multiEpisodeRangeRe        = regexp.MustCompile(`(?i)S(\d+)E(\d+)-E?(\d+)`)
+	multiEpisodeXRangeRe       = regexp.MustCompile(`(?i)(?:^|[.\-_\s/\\])(\d{1,2})x(\d{1,3})(?:-|x)(\d{1,3})(?:$|[.\-_\s])`)
+	episodeXFormatRe           = regexp.MustCompile(`(?i)(?:^|[.\-_\s/\\])(\d{1,2})x(\d{1,3})(?:$|[.\-_\s])`)
 	multiEpisodeEPRangeRe      = regexp.MustCompile(`(?i)(?:^|[.\-_\s/\\])EP(\d+)-E?P?(\d+)`)
 	multiEpisodeChineseRangeRe = regexp.MustCompile(`第(\d+)[\-~](\d+)集`)
 	episodeEPFormatRe          = regexp.MustCompile(`(?i)(?:^|[.\-_\s/\\])EP(\d+)`)
+	episodeWordFormatRe        = regexp.MustCompile(`(?i)(?:^|[.\-_\s/\\])Episode\s*(\d+)(?:$|[.\-_\s])`)
 	episodeChineseRe           = regexp.MustCompile(`第(\d+)集`)
+	episodeDateRe              = regexp.MustCompile(`(?:^|[.\-_\s/\\])((?:19|20)\d{2})[.\-_](\d{2})[.\-_](\d{2})(?:$|[.\-_\s])`)
 	episodeBareNumberRe        = regexp.MustCompile(`[/\\](\d+)\.[^/\\]+$`)
 	episodeLastNumberRe        = regexp.MustCompile(`(\d+)\.[^./\\]+$`)
 )
@@ -85,7 +89,17 @@ func resolveEpisodeNumber(item MediaItem) (int, bool) {
 			return n, true
 		}
 	}
+	if m := episodeXFormatRe.FindStringSubmatch(item.Path); len(m) == 3 {
+		if n, err := strconv.Atoi(m[2]); err == nil {
+			return n, true
+		}
+	}
 	if m := episodeEPFormatRe.FindStringSubmatch(item.Path); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			return n, true
+		}
+	}
+	if m := episodeWordFormatRe.FindStringSubmatch(item.Path); len(m) == 2 {
 		if n, err := strconv.Atoi(m[1]); err == nil {
 			return n, true
 		}
@@ -119,13 +133,30 @@ func episodeDuplicateKey(item MediaItem) (string, bool) {
 		}
 		return fmt.Sprintf("series:%s:S%dE%s-%s", item.SeriesID, sn, m[2], m[3]), false
 	}
+	if m := multiEpisodeXRangeRe.FindStringSubmatch(item.Path); len(m) == 4 {
+		sn := seasonNum
+		if s, err := strconv.Atoi(m[1]); err == nil && !seasonFromPathRe.MatchString(item.Path) {
+			sn = s
+		}
+		return fmt.Sprintf("series:%s:S%dE%s-%s", item.SeriesID, sn, m[2], m[3]), false
+	}
 	if m := multiEpisodeEPRangeRe.FindStringSubmatch(item.Path); len(m) == 3 {
 		return fmt.Sprintf("series:%s:S%dEP%s-%s", item.SeriesID, seasonNum, m[1], m[2]), false
 	}
 	if m := multiEpisodeChineseRangeRe.FindStringSubmatch(item.Path); len(m) == 3 {
 		return fmt.Sprintf("series:%s:S%dE%s-%s", item.SeriesID, seasonNum, m[1], m[2]), false
 	}
+	if !episodeFromFilenameRe.MatchString(item.Path) && !episodeXFormatRe.MatchString(item.Path) {
+		if m := episodeDateRe.FindStringSubmatch(item.Path); len(m) == 4 {
+			return fmt.Sprintf("series:%s:D%s-%s-%s", item.SeriesID, m[1], m[2], m[3]), false
+		}
+	}
 
+	if m := episodeXFormatRe.FindStringSubmatch(item.Path); len(m) == 3 && !seasonFromPathRe.MatchString(item.Path) {
+		if s, err := strconv.Atoi(m[1]); err == nil {
+			seasonNum = s
+		}
+	}
 	epNum, reliable := resolveEpisodeNumber(item)
 	if epNum == 0 && !reliable {
 		return "", true

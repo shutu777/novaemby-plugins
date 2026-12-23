@@ -15,9 +15,10 @@ var (
 		".ts": true, ".m2ts": true, ".mov": true, ".wmv": true,
 		".flv": true, ".webm": true, ".rmvb": true, ".iso": true,
 	}
-	tmdbTagRe    = regexp.MustCompile(`(?i)[\{\[\(]tmdb[-=](\d+)[\}\]\)]`)
-	seasonDirRe  = regexp.MustCompile(`(?i)^Season\s+\d+$|^Specials$|^SPs?$`)
-	yearSuffixRe = regexp.MustCompile(`\s*\(\d{4}\).*$`)
+	tmdbTagRe         = regexp.MustCompile(`(?i)[\{\[\(]tmdb(?:id)?[-=_:](\d+)[\}\]\)]`)
+	seasonDirRe       = regexp.MustCompile(`(?i)(?:^|[\s._-])Season\s+\d+$|^Specials$|^SPs?$`)
+	yearSuffixRe      = regexp.MustCompile(`\s*\(\d{4}\).*$`)
+	inlineExtraFileRe = regexp.MustCompile(`(?i)[.\-_ ](?:trailer|sample|behindthescenes|deleted|deletedscene|featurette|interview|scene|short|other|extra)(?:[-_ ]?\d+)?$`)
 )
 
 // fsMediaFile 表示从容器挂载媒体目录高速扫描到的单个视频 / STRM 文件。
@@ -50,7 +51,12 @@ func isReadableDir(dir string) bool {
 
 func isVideoOrStrm(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
-	return videoExtensions[ext]
+	if !videoExtensions[ext] {
+		return false
+	}
+	// 对齐 NovaEmby 0.17.94：忽略同目录内联预告片、花絮与样片，避免误判为重复单集
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	return !inlineExtraFileRe.MatchString(stem)
 }
 
 // extractSeriesMeta 从剧集目录名提取剧名与 {tmdb-xxx}（如有）。
@@ -101,8 +107,16 @@ func resolveSeriesDirForFile(rootDir, filePath string) string {
 }
 
 // walkLibraryEpisodesFS 遍历单个媒体库挂载目录下的 STRM / 视频文件并返回原始文件列表。
-func walkLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string) ([]fsMediaFile, error) {
+// 跳过非媒体目录且不在遍历阶段对每个文件执行 stat（避免 CD2/FUSE 挂载触发海量 getattr 阻塞）。
+func walkLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string, onProgress func(delta int)) ([]fsMediaFile, error) {
 	var files []fsMediaFile
+	pending := 0
+	flush := func() {
+		if pending > 0 && onProgress != nil {
+			onProgress(pending)
+			pending = 0
+		}
+	}
 	for _, root := range roots {
 		if !isReadableDir(root) {
 			continue
@@ -116,17 +130,13 @@ func walkLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 			}
 			name := d.Name()
 			if d.IsDir() {
-				if p != root && (strings.HasPrefix(name, ".") || name == "@eaDir" || name == "#recycle") {
+				if p != root && isIgnoredOrphanDirName(name) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			// 仅跳过指向目录的软链，允许指向 .strm / 视频文件的软链
-			if d.Type()&os.ModeSymlink != 0 {
-				if info, err := os.Stat(p); err != nil || info.IsDir() {
-					return nil
-				}
-			}
+			// 绝不对软链调用 os.Stat：SA/Symedia 软链可能指向 CD2 FUSE 挂载，stat 会触发海量网盘请求卡死；
+			// filepath.WalkDir 天然不递归进入软链目录，此处直接按文件名后缀判定视频/.strm 即可。
 			if !isVideoOrStrm(name) {
 				return nil
 			}
@@ -136,24 +146,22 @@ func walkLibraryEpisodesFS(ctx context.Context, roots []string, libraryName stri
 			if sTmdb != "" {
 				sKey = "tmdb:" + sTmdb
 			}
-			var sz int64
-			if strings.ToLower(filepath.Ext(name)) != ".strm" {
-				if info, err := d.Info(); err == nil {
-					sz = info.Size()
-				}
-			}
 			files = append(files, fsMediaFile{
 				Path:        p,
 				FileName:    name,
-				FileSize:    sz,
 				SeriesDir:   sDir,
 				SeriesKey:   sKey,
 				SeriesName:  sName,
 				SeriesTMDB:  sTmdb,
 				LibraryName: libraryName,
 			})
+			pending++
+			if pending >= 500 {
+				flush()
+			}
 			return nil
 		})
+		flush()
 		if err != nil {
 			return files, err
 		}
@@ -201,7 +209,7 @@ func groupFSDuplicateEpisodes(files []fsMediaFile, crossLibrary bool) map[string
 
 // scanLibraryEpisodesFS 单库便捷包装（兼容测试与同库扫描）。
 func scanLibraryEpisodesFS(ctx context.Context, roots []string, libraryName string) (int, map[string][]fsMediaFile, error) {
-	files, err := walkLibraryEpisodesFS(ctx, roots, libraryName)
+	files, err := walkLibraryEpisodesFS(ctx, roots, libraryName, nil)
 	if err != nil {
 		return len(files), nil, err
 	}

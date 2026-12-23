@@ -64,6 +64,31 @@ type DuplicateGroup struct {
 	Items       []DuplicateMedia `json:"items"`
 }
 
+// OrphanFile 表示 STRM 目录下无对应 .strm / 视频主文件的孤立残留附属文件（NFO / JSON / 图片）。
+type OrphanFile struct {
+	ID          int64  `json:"id"`
+	Path        string `json:"path"`
+	Dir         string `json:"dir"`
+	FileName    string `json:"fileName"`
+	Category    string `json:"category"` // nfo / json / image
+	Ext         string `json:"ext"`
+	LibraryName string `json:"libraryName"`
+	FileSize    int64  `json:"fileSize"`
+	ModTime     string `json:"modTime"`
+	Reason      string `json:"reason"`
+	CreatedAt   string `json:"createdAt"`
+}
+
+// OrphanSummary 汇总当前检出的 STRM 残留附属文件统计。
+type OrphanSummary struct {
+	Total      int64 `json:"total"`
+	NFOCount   int64 `json:"nfoCount"`
+	JSONCount  int64 `json:"jsonCount"`
+	ImageCount int64 `json:"imageCount"`
+	DirCount   int64 `json:"dirCount"`
+	TotalBytes int64 `json:"totalBytes"`
+}
+
 // PreviewItem 是重复媒体清理预览中的单条记录。
 type PreviewItem struct {
 	ItemID       string `json:"itemId"`
@@ -128,6 +153,7 @@ type LibraryCount struct {
 	Episodes     int64  `json:"episodes"`
 	AnomalyCount int64  `json:"anomalyCount"`
 	DupGroups    int64  `json:"dupGroups"`
+	OrphanCount  int64  `json:"orphanCount"`
 }
 
 // FreshnessInfo 表示本地缓存与宿主条目总数的新鲜度对比。
@@ -169,6 +195,7 @@ type PluginPrefs struct {
 	DeleteConcurrency       int      `json:"deleteConcurrency"`
 	ExcludedLibraries       []string `json:"excludedLibraries"`
 	ScrapeExcludedLibraries []string `json:"scrapeExcludedLibraries"`
+	OrphanExcludedLibraries []string `json:"orphanExcludedLibraries"`
 }
 
 // LibraryInfo 返回给前端的媒体库基础信息（不包含物理路径）。

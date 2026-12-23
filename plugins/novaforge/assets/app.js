@@ -57,6 +57,16 @@
         reqSeq: 0,
       },
     },
+    orphan: {
+      category: "all", // all | nfo | json | image
+      library: "",
+      q: "",
+      page: 1,
+      size: 50,
+      data: null,
+      selected: new Map(),
+      permissionWarning: false,
+    },
     testConn: null,
     libraries: null,
     modalCleanup: null,
@@ -127,6 +137,7 @@
       scrape: sync.currentLibrary ? `极速直扫刮削异常 · ${sync.currentLibrary}` : "正在 4 并发直扫电影与剧集元数据…",
       duplicate: sync.currentLibrary ? `极速直扫重复媒体 · ${sync.currentLibrary}` : "正在直扫重复电影与挂载 STRM 剧集…",
       resolve: sync.currentLibrary ? `按需反查重复项体积 · ${sync.currentLibrary}` : "正在向宿主反查重复条目 ID 与大小…",
+      orphan: sync.currentLibrary ? `极速直扫 STRM 残留文件 · ${sync.currentLibrary}` : "正在遍历挂载 STRM 目录检查残留 NFO / JSON / 图片…",
     };
     $("syncBannerTitle").textContent = phaseMap[sync.phase] || "正在极速巡检媒体库…";
     const processed = C.num(sync.processedItems);
@@ -136,7 +147,8 @@
       ? `${engTag}${C.formatCount(processed)} / ${C.formatCount(total)}`
       : `${engTag}已扫描 ${C.formatCount(processed)} 条`;
     let pct = 14;
-    if (sync.phase === "resolve") pct = 90;
+    if (sync.phase === "orphan") pct = 93;
+    else if (sync.phase === "resolve") pct = 89;
     else if (total > 0) pct = Math.max(8, Math.min(86, Math.round((processed / total) * 86)));
     $("syncProgress").style.width = `${pct}%`;
   }
@@ -158,6 +170,8 @@
           } else {
             const sec = res.sync && res.sync.durationMs ? `（耗时 ${(res.sync.durationMs / 1000).toFixed(1)}s）` : "";
             C.toast(`极速巡检已完成${sec}`);
+            state.orphan.selected.clear();
+            state.orphan.permissionWarning = false;
           }
           await loadBootstrap(true);
           await renderView();
@@ -182,7 +196,7 @@
       const res = await C.api("./api/sync", { method: "POST", body: { mode: scanMode } });
       renderSyncBanner(res.sync);
       startSyncPolling();
-      const label = { scrape: "刮削异常极速直扫", duplicate: "重复媒体极速直扫", all: "全量极速巡检" }[scanMode] || "极速巡检";
+      const label = { scrape: "刮削异常极速直扫", duplicate: "重复媒体极速直扫", orphan: "STRM 残留文件极速直扫", all: "全量极速巡检" }[scanMode] || "极速巡检";
       C.toast(`已启动${label}`);
     } catch (e) {
       showError(e.message);
@@ -246,10 +260,17 @@
     bd.textContent = dc > 999 ? "999+" : String(dc);
     bd.hidden = dc === 0;
 
+    const oc = boot.orphanSummary ? C.num(boot.orphanSummary.total) : 0;
+    const bo = $("badgeOrphan");
+    if (bo) {
+      bo.textContent = oc > 999 ? "999+" : String(oc);
+      bo.hidden = oc === 0;
+    }
+
     renderProbeBadge();
   }
 
-  const VALID_VIEWS = new Set(["overview", "scrape", "duplicates", "probe", "settings"]);
+  const VALID_VIEWS = new Set(["overview", "scrape", "duplicates", "probe", "orphans", "settings"]);
 
   function getBasePath() {
     try {
@@ -329,6 +350,13 @@
       state.probe.category = params.get("category") || "";
       state.probe.after = "";
       state.probe.cursorStack = [];
+    } else if (view === "orphans") {
+      const cat = params.get("category");
+      state.orphan.category = (cat === "nfo" || cat === "json" || cat === "image") ? cat : "all";
+      state.orphan.library = params.get("library") || "";
+      state.orphan.q = params.get("q") || "";
+      const p = parseInt(params.get("page") || "1", 10);
+      state.orphan.page = Number.isFinite(p) && p >= 1 ? p : 1;
     }
   }
 
@@ -354,6 +382,12 @@
       if (f.kind) qs.set("kind", f.kind);
       if (f.libraryId) qs.set("libraryId", f.libraryId);
       if (f.category) qs.set("category", f.category);
+    } else if (view === "orphans") {
+      const f = state.orphan;
+      if (f.category && f.category !== "all") qs.set("category", f.category);
+      if (f.library) qs.set("library", f.library);
+      if (f.q) qs.set("q", f.q);
+      if (f.page > 1) qs.set("page", String(f.page));
     }
     return qs;
   }
@@ -396,6 +430,7 @@
       else if (state.view === "scrape") await renderScrapeView();
       else if (state.view === "duplicates") await renderDuplicateView();
       else if (state.view === "probe") await renderProbeView();
+      else if (state.view === "orphans") await renderOrphanView();
       else if (state.view === "settings") await renderSettingsView();
     } catch (e) {
       showError(e.message);
@@ -404,26 +439,26 @@
 
   // ───── 视图 1：Bento 总览 ─────
 
-  function computeHealthSummary({ total, movies, series, episodes, anomalyTotal, missingPoster, dupGroups, dupDeletable, probeSummary }) {
+  function computeHealthSummary({ total, movies, series, episodes, anomalyTotal, missingPoster, dupGroups, dupDeletable, orphanTotal, probeSummary }) {
     const probeReady = probeSummary && probeSummary.status === "ready";
     const probeFailed = probeReady ? C.num(probeSummary.total) : 0;
     const probeHasMore = Boolean(probeReady && probeSummary.hasMore);
 
-    if (total === 0 && probeFailed === 0) {
+    if (total === 0 && probeFailed === 0 && orphanTotal === 0) {
       return {
         score: 100,
         label: "尚未巡检",
         headline: "准备开始首次媒体库质量巡检",
-        desc: "点击右上角「全量巡检」，NovaForge 将通过回环接口流式建立本地索引并检测刮削异常与重复版本。",
+        desc: "点击右上角「全量巡检」，NovaForge 将通过回环接口与挂载目录直扫检测刮削异常、重复版本与 STRM 残留文件。",
       };
     }
 
-    if (anomalyTotal === 0 && dupDeletable === 0 && probeFailed === 0) {
+    if (anomalyTotal === 0 && dupDeletable === 0 && probeFailed === 0 && orphanTotal === 0) {
       return {
         score: 100,
         label: "状态极佳",
-        headline: "媒体库整洁有序，未发现异常或冗余",
-        desc: `已索引 ${C.formatCount(total)} 条媒体，所有电影与剧集均拥有完整封面与外部 ID，且无重复版本与探测失败。`,
+        headline: "媒体库整洁有序，未发现异常或残留",
+        desc: `已索引 ${C.formatCount(total)} 条媒体，所有电影与剧集均拥有完整封面与外部 ID，且无重复版本、探测失败与 STRM 残留附属文件。`,
       };
     }
 
@@ -448,7 +483,12 @@
       ? Math.min(30, Math.min(18, Math.log1p(dupEffective) * 3.0) + Math.min(15, (dupEffective / catalogBase) * 200))
       : 0;
 
-    const rawScore = Math.round(100 - Math.min(100, scrapePenalty + probePenalty + dupPenalty));
+    // STRM 残留附属文件扣分（最高 15 分）：不影响播放但会干扰扫库与产生垃圾
+    const orphanPenalty = orphanTotal > 0
+      ? Math.min(15, Math.log1p(orphanTotal) * 2.1)
+      : 0;
+
+    const rawScore = Math.round(100 - Math.min(100, scrapePenalty + probePenalty + dupPenalty + orphanPenalty));
     // 只要存在任一异常，最高不超过 99 分
     const score = Math.max(0, Math.min(99, rawScore));
 
@@ -456,6 +496,7 @@
     if (anomalyTotal > 0) parts.push(`${C.formatCount(anomalyTotal)} 处刮削异常`);
     if (probeFailed > 0) parts.push(`${C.formatCount(probeFailed)}${probeHasMore ? "+" : ""} 条探测失败`);
     if (dupGroups > 0) parts.push(`${C.formatCount(dupGroups)} 组重复媒体`);
+    if (orphanTotal > 0) parts.push(`${C.formatCount(orphanTotal)} 个 STRM 残留文件`);
     const summaryText = parts.join("、");
 
     const advice = [];
@@ -463,6 +504,7 @@
     if (missingPoster > 0) advice.push(`补全 ${C.formatCount(missingPoster)} 个缺失封面`);
     else if (anomalyTotal > 0) advice.push("修复缺失外部 ID 的刮削条目");
     if (dupDeletable > 0) advice.push(`精简 ${C.formatCount(dupDeletable)} 个冗余版本`);
+    if (orphanTotal > 0) advice.push(`清理 ${C.formatCount(orphanTotal)} 个无对应 STRM 的残留附属文件`);
 
     if (score >= 85) {
       return {
@@ -494,6 +536,7 @@
     const cache = b.cache || {};
     const sc = b.scrapeSummary || {};
     const dup = state.dup.mode === "dual" ? (b.dupDual || {}) : (b.dupSingle || {});
+    const orph = b.orphanSummary || {};
     const pb = state.probe.summary;
     const libs = cache.libraries || [];
     const total = C.num(cache.totalItems);
@@ -503,6 +546,7 @@
     const anomalyTotal = C.num(sc.total);
     const dupGroups = C.num(dup.totalGroups);
     const dupDeletable = C.num(dup.deletableCount);
+    const orphanTotal = C.num(orph.total);
 
     const health = computeHealthSummary({
       total,
@@ -513,6 +557,7 @@
       missingPoster: C.num(sc.missingPoster),
       dupGroups,
       dupDeletable,
+      orphanTotal,
       probeSummary: pb,
     });
     const healthScore = health.score;
@@ -577,13 +622,14 @@
 
     const libRows = libs.length ? libs.slice(0, 10).map((l) => {
       const w = Math.max(3, Math.round((C.num(l.total) / maxLib) * 100));
-      const gotoView = l.anomalyCount > 0 ? "scrape" : l.dupGroups > 0 ? "duplicates" : "scrape";
+      const gotoView = l.anomalyCount > 0 ? "scrape" : l.dupGroups > 0 ? "duplicates" : l.orphanCount > 0 ? "orphans" : "scrape";
       return `<div class="lib-row" data-lib-jump="${C.esc(l.name)}" data-lib-view="${gotoView}" title="点击筛选该媒体库">
         <div class="lib-row-head">
           <span class="lib-name">${C.esc(l.name)}</span>
           <span class="lib-badges">
             ${l.anomalyCount > 0 ? `<span class="chip tone-rose">${C.formatCount(l.anomalyCount)} 异常</span>` : ""}
             ${l.dupGroups > 0 ? `<span class="chip tone-amber">${C.formatCount(l.dupGroups)} 重复</span>` : ""}
+            ${l.orphanCount > 0 ? `<span class="chip tone-violet">${C.formatCount(l.orphanCount)} 残留</span>` : ""}
             <span class="tabular" style="font-size:12px;color:var(--muted);">${C.formatCount(l.total)}</span>
           </span>
         </div>
@@ -592,7 +638,7 @@
     }).join("") : C.empty("暂无媒体库分布", "执行首次全量巡检后，可在此查看并一键筛选各媒体库。");
 
     const logs = b.logs || [];
-    const modLabels = { sync: "全量同步", scrape_anomaly: "刮削异常", duplicate_media: "重复媒体" };
+    const modLabels = { sync: "全量巡检", scrape_anomaly: "刮削异常", duplicate_media: "重复媒体", orphan_files: "残留文件" };
     const logHTML = logs.length ? `<div class="table-wrap"><table>
       <thead><tr><th>完成时间</th><th>任务模块</th><th>状态</th><th>扫描规模</th><th>检出数</th><th>摘要</th></tr></thead>
       <tbody>${logs.slice(0, 8).map((l) => `<tr>
@@ -615,9 +661,10 @@
             <h1>${C.esc(healthHeadline)}</h1>
             <p>${C.esc(healthDesc)}</p>
             <div class="health-actions">
-              <button type="button" class="btn btn-primary" data-goto="scrape">${C.icon("alert", 14)}<span>处理刮削异常</span></button>
-              <button type="button" class="btn" data-goto="duplicates">${C.icon("copy", 14)}<span>治理重复媒体</span></button>
-              <button type="button" class="btn" data-goto="probe">${C.icon("activity", 14)}<span>排查探测失败</span></button>
+              <button type="button" class="btn btn-primary" data-goto="scrape">${C.icon("alert", 14)}<span>刮削异常</span></button>
+              <button type="button" class="btn" data-goto="duplicates">${C.icon("copy", 14)}<span>重复媒体</span></button>
+              <button type="button" class="btn" data-goto="probe">${C.icon("activity", 14)}<span>探测失败</span></button>
+              <button type="button" class="btn" data-goto="orphans">${C.icon("filex", 14)}<span>残留文件</span></button>
             </div>
           </div>
         </section>
@@ -642,6 +689,22 @@
             <div class="metric-top"><span>探测失败条目</span><span class="metric-ico ${probeTone}">${C.icon("activity", 16)}</span></div>
             <div class="metric-val tabular">${C.esc(probeVal)}</div>
             <div class="metric-foot">${C.esc(probeFoot)}</div>
+          </div>
+          <div class="metric-tile is-wide is-clickable" data-goto="orphans">
+            <div class="metric-wide-left">
+              <span class="metric-ico ${orphanTotal > 0 ? "tone-violet" : "tone-emerald"}">${C.icon("filex", 16)}</span>
+              <div class="metric-wide-copy">
+                <div class="metric-wide-title">STRM 残留附属文件</div>
+                <div class="metric-foot">${orphanTotal > 0
+                  ? `NFO ${C.formatCount(orph.nfoCount)} · JSON ${C.formatCount(orph.jsonCount)} · 图片 ${C.formatCount(orph.imageCount)} · 分布 ${C.formatCount(orph.dirCount)} 个目录（${C.formatSize(orph.totalBytes)}）`
+                  : (b.lastOrphanAt ? `最近直扫 ${b.lastOrphanAt} · 未发现无对应 STRM 的残留垃圾` : "点击检查 STRM 目录下洗版遗留的 NFO / JSON / 图片")
+                }</div>
+              </div>
+            </div>
+            <div class="metric-wide-right">
+              <span class="metric-val tabular">${C.formatCount(orphanTotal)}</span>
+              <span style="font-size:12px;color:var(--muted);">个</span>
+            </div>
           </div>
         </div>
       </div>
@@ -698,6 +761,9 @@
         if (target === "duplicates") {
           state.dup.library = lib;
           state.dup.page = 1;
+        } else if (target === "orphans") {
+          state.orphan.library = lib;
+          state.orphan.page = 1;
         } else {
           state.scrape.library = lib;
           state.scrape.page = 1;
@@ -2003,6 +2069,389 @@
     }
   }
 
+  // ───── 视图 3.8：STRM 残留附属文件（洗版遗留 NFO / JSON / 图片） ─────
+
+  function buildOrphanExportURL(f, format) {
+    const qs = new URLSearchParams({ format: format || "csv" });
+    if (f.category && f.category !== "all") qs.set("category", f.category);
+    if (f.library) qs.set("library", f.library);
+    if (f.q) qs.set("q", f.q);
+    return new URL(`./api/orphan-files/export?${qs.toString()}`, document.baseURI).toString();
+  }
+
+  function orphanCategoryBadge(cat) {
+    if (cat === "nfo") return `<span class="chip tone-amber">NFO</span>`;
+    if (cat === "json") return `<span class="chip tone-violet">JSON</span>`;
+    if (cat === "image") return `<span class="chip tone-accent">图片</span>`;
+    return `<span class="chip">${C.esc(cat || "其他")}</span>`;
+  }
+
+  async function renderOrphanView() {
+    const activeEl = document.activeElement;
+    const keepFocus = activeEl && activeEl.id === "orSearch";
+    const selPos = keepFocus ? activeEl.selectionStart : null;
+
+    const f = state.orphan;
+    const qs = new URLSearchParams({
+      category: f.category,
+      library: f.library,
+      q: f.q,
+      page: String(f.page),
+      size: String(f.size),
+    });
+    const data = await C.api(`./api/orphan-files?${qs.toString()}`);
+    f.data = data;
+    f.page = data.page || 1;
+    syncURL("replace");
+
+    const libs = (state.boot && state.boot.cache && state.boot.cache.libraries) || [];
+    const sum = data.summary || {};
+    const items = data.items || [];
+    const filteredTotal = C.num(data.total);
+    const filteredBytes = C.num(data.filteredBytes);
+
+    const libOptions = `<option value="">全部媒体库</option>` + libs.map((l) =>
+      `<option value="${C.esc(l.name)}"${f.library === l.name ? " selected" : ""}>${C.esc(l.name)}</option>`
+    ).join("");
+
+    const allPageSelected = items.length > 0 && items.every((it) => f.selected.has(it.id));
+    const selectedCount = f.selected.size;
+    const csvHref = buildOrphanExportURL(f, "csv");
+    const shHref = buildOrphanExportURL(f, "sh");
+    const hasFilter = (f.category && f.category !== "all") || Boolean(f.library) || Boolean(f.q);
+
+    let permBanner = "";
+    if (f.permissionWarning) {
+      permBanner = `<div class="callout tone-amber" style="margin-bottom:16px;">
+        <div class="callout-left">
+          <span class="callout-ico">${C.icon("shield")}</span>
+          <div>
+            <strong>部分文件因目录写权限不足未能直接删除</strong>
+            <p>NovaEmby 插件在部分容器中以 <code>nobody</code> 身份运行，或媒体目录为只读挂载。你可以点击右上角「清理脚本 (.sh)」下载安全清理脚本，在宿主机 / NAS 终端中一键执行。</p>
+          </div>
+        </div>
+        <a class="btn btn-primary small" href="${C.esc(shHref)}" download>${C.icon("terminal", 14)}<span>下载清理脚本</span></a>
+      </div>`;
+    }
+
+    let tableHTML = "";
+    if (!items.length) {
+      if (!data.lastAnalyzed && C.num(sum.total) === 0) {
+        tableHTML = C.empty(
+          "尚未扫描 STRM 残留附属文件",
+          "点击右上角「立即直扫」或「全量巡检」，NovaForge 将高速遍历挂载的 STRM 目录，检出洗版或删片后遗留的无对应 .strm 的 NFO、JSON 与缩略图。"
+        );
+      } else if (C.num(sum.total) > 0) {
+        tableHTML = C.empty("当前筛选条件下暂无结果", "试试切换文件类型、媒体库或清空搜索关键词。");
+      } else {
+        tableHTML = C.empty("STRM 目录整洁有序，未发现残留附属文件", "未检测到无对应 .strm 的 NFO、MediaInfo JSON 或缩略图文件。");
+      }
+    } else {
+      tableHTML = `<div class="table-wrap"><table>
+        <thead><tr>
+          <th style="width:36px;text-align:center;">
+            <input type="checkbox" id="orSelectAll" aria-label="全选本页"${allPageSelected ? " checked" : ""}>
+          </th>
+          <th>残留文件 / 所在目录</th>
+          <th>类型</th>
+          <th>媒体库</th>
+          <th>判定原因</th>
+          <th>大小 / 修改时间</th>
+          <th>操作</th>
+        </tr></thead>
+        <tbody>${items.map((it) => {
+          const checked = f.selected.has(it.id);
+          return `<tr>
+            <td style="text-align:center;">
+              <input type="checkbox" data-or-chk="${C.esc(it.id)}" aria-label="选择 ${C.esc(it.fileName)}"${checked ? " checked" : ""}>
+            </td>
+            <td>
+              <div style="min-width:260px;max-width:520px;">
+                <div class="media-title" style="white-space:normal;word-break:break-all;line-height:1.38;" data-copy="${C.esc(it.fileName)}" title="点击复制文件名">${C.esc(it.fileName)}</div>
+                <div class="media-path" style="white-space:normal;word-break:break-all;" data-copy="${C.esc(it.path)}" title="点击复制完整路径：${C.esc(it.path)}">${C.esc(it.dir)}</div>
+              </div>
+            </td>
+            <td>${orphanCategoryBadge(it.category)}</td>
+            <td><span class="chip">${C.esc(it.libraryName || "未分组")}</span></td>
+            <td style="font-size:12.5px;color:var(--text-2);white-space:nowrap;">${C.esc(it.reason || "无对应 STRM")}</td>
+            <td style="white-space:nowrap;">
+              <div class="tabular" style="font-size:12.5px;font-weight:600;">${C.esc(C.formatSize(it.fileSize))}</div>
+              <div class="tabular" style="font-size:11px;color:var(--muted);">${C.esc(it.modTime || "—")}</div>
+            </td>
+            <td>
+              <button type="button" class="btn btn-danger-soft small" data-or-del="${C.esc(it.id)}">${C.icon("trash", 14)}<span>删除</span></button>
+            </td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>`;
+    }
+
+    const pagerHTML = data.pages > 1 ? `<div class="pager">
+      <button type="button" class="btn small" id="orPrev" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+      <span class="tabular">第 ${data.page} / ${data.pages} 页 · 共 ${C.formatCount(filteredTotal)} 个</span>
+      <button type="button" class="btn small" id="orNext" ${data.page >= data.pages ? "disabled" : ""}>下一页</button>
+    </div>` : "";
+
+    const orphanExLibs = (state.boot && state.boot.config && state.boot.config.orphanExcludedLibraries) || [];
+    const orphanExHint = orphanExLibs.length
+      ? ` · <span title="${C.esc(orphanExLibs.join("、"))}">已排除 ${orphanExLibs.length} 个媒体库</span>`
+      : "";
+
+    $("view").innerHTML = `<div class="stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">STRM 残留附属文件清理</h2>
+            <p class="card-sub">共 ${C.formatCount(sum.total)} 个残留文件（${C.formatCount(sum.dirCount)} 个目录 · 共占 ${C.esc(C.formatSize(sum.totalBytes))}）· NFO ${C.formatCount(sum.nfoCount)} · JSON ${C.formatCount(sum.jsonCount)} · 图片 ${C.formatCount(sum.imageCount)} · 最近直扫 ${C.esc(data.lastAnalyzed || "—")}${orphanExHint}</p>
+          </div>
+          <div class="row-actions" style="flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary small" id="btnReanalyzeOrphan">${C.icon("play", 14)}<span>立即直扫</span></button>
+            <button type="button" class="btn btn-ghost small" id="orClearSel"${selectedCount === 0 ? " hidden" : ""}>清空已选</button>
+            <button type="button" class="btn btn-danger-soft small" id="orBatchDel" ${selectedCount === 0 ? "disabled title=\"请先在下方勾选要删除的文件\"" : ""}>${C.icon("trash", 14)}<span id="orBatchDelText">${selectedCount > 0 ? `删除已选 (${C.formatCount(selectedCount)})` : "删除已选"}</span></button>
+            ${filteredTotal > 0 ? `<button type="button" class="btn btn-danger small" id="orDeleteAll">${C.icon("trash", 14)}<span>${hasFilter ? `清理筛选全部 (${C.formatCount(filteredTotal)})` : `一键清理全部 (${C.formatCount(filteredTotal)})`}</span></button>` : ""}
+            ${filteredTotal > 0 ? `<a class="btn small" href="${C.esc(csvHref)}" download>${C.icon("download", 14)}<span>CSV</span></a>` : ""}
+            ${filteredTotal > 0 ? `<a class="btn small" href="${C.esc(shHref)}" download title="适用于只读挂载或 nobody 无写权限场景">${C.icon("terminal", 14)}<span>清理脚本 (.sh)</span></a>` : ""}
+          </div>
+        </div>
+
+        ${permBanner}
+
+        <div class="toolbar-bar">
+          <div class="toolbar-group">
+            <div class="segmented" id="orCatSeg">
+              <button type="button" data-val="all" class="${f.category === "all" ? "is-active" : ""}">全部 ${C.formatCount(sum.total)}</button>
+              <button type="button" data-val="nfo" class="${f.category === "nfo" ? "is-active" : ""}">NFO ${C.formatCount(sum.nfoCount)}</button>
+              <button type="button" data-val="json" class="${f.category === "json" ? "is-active" : ""}">JSON ${C.formatCount(sum.jsonCount)}</button>
+              <button type="button" data-val="image" class="${f.category === "image" ? "is-active" : ""}">图片 ${C.formatCount(sum.imageCount)}</button>
+            </div>
+            <select id="orLibSel" aria-label="媒体库">${libOptions}</select>
+          </div>
+          <div class="toolbar-group">
+            <label class="search-box">
+              ${C.icon("search", 14)}
+              <input type="search" id="orSearch" value="${C.esc(f.q)}" placeholder="搜索文件名或目录…">
+            </label>
+          </div>
+        </div>
+
+        ${tableHTML}
+        ${pagerHTML}
+      </section>
+    </div>`;
+
+    bindCopyHandlers($("view"));
+    if (keepFocus && $("orSearch")) {
+      $("orSearch").focus();
+      if (selPos != null) $("orSearch").setSelectionRange(selPos, selPos);
+    }
+
+    const itemById = new Map();
+    items.forEach((it) => itemById.set(it.id, it));
+
+    const syncSelectionUI = () => {
+      const cnt = f.selected.size;
+      const batchBtn = $("orBatchDel");
+      const batchText = $("orBatchDelText");
+      if (batchBtn) {
+        batchBtn.disabled = cnt === 0;
+        batchBtn.title = cnt === 0 ? "请先在下方勾选要删除的文件" : "";
+      }
+      if (batchText) {
+        batchText.textContent = cnt > 0 ? `删除已选 (${C.formatCount(cnt)})` : "删除已选";
+      }
+      const clearBtn = $("orClearSel");
+      if (clearBtn) clearBtn.hidden = cnt === 0;
+      const selAll = $("orSelectAll");
+      if (selAll) {
+        selAll.checked = items.length > 0 && items.every((it) => f.selected.has(it.id));
+      }
+    };
+
+    const openOrphanDeleteModal = ({ targets, deleteAll }) => {
+      const count = deleteAll ? filteredTotal : targets.length;
+      if (count <= 0) {
+        C.toast("没有可删除的残留文件");
+        return;
+      }
+      const preview = deleteAll ? items.slice(0, 12) : targets.slice(0, 12);
+      const moreCount = Math.max(0, count - preview.length);
+      const sizeText = deleteAll
+        ? C.formatSize(filteredBytes)
+        : C.formatSize(targets.reduce((acc, it) => acc + C.num(it.fileSize), 0));
+
+      const bodyHTML = `
+        <div class="callout tone-amber" style="margin-bottom:14px;">
+          <div class="callout-left">
+            <span class="callout-ico">${C.icon("shield")}</span>
+            <div>
+              <strong>安全白名单删除（含实时目录复核）</strong>
+              <p>将从磁盘永久删除这 <strong>${C.formatCount(count)}</strong> 个残留附属文件（约 ${C.esc(sizeText)}）。服务端仅允许删除 NFO / JSON / 图片文件，绝不删除任何 <code>.strm</code> 或视频文件；删除前会实时复核目录，若期间恢复了同名 <code>.strm</code> 将自动跳过。</p>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:280px;overflow:auto;">
+          <table>
+            <thead><tr><th>文件名</th><th>类型</th><th>媒体库</th><th>大小</th></tr></thead>
+            <tbody>${preview.map((it) => `<tr>
+              <td>
+                <div class="media-title">${C.esc(it.fileName)}</div>
+                <div class="media-path">${C.esc(it.dir)}</div>
+              </td>
+              <td>${orphanCategoryBadge(it.category)}</td>
+              <td>${C.esc(it.libraryName || "—")}</td>
+              <td class="tabular" style="white-space:nowrap;">${C.esc(C.formatSize(it.fileSize))}</td>
+            </tr>`).join("")}</tbody>
+          </table>
+        </div>
+        ${moreCount > 0 ? `<p style="margin-top:8px;font-size:12px;color:var(--muted);">以及其余 ${C.formatCount(moreCount)} 个残留附属文件…</p>` : ""}
+      `;
+
+      openModal({
+        title: deleteAll
+          ? (hasFilter ? `确认清理当前筛选的 ${C.formatCount(count)} 个残留文件` : `确认一键清理全部 ${C.formatCount(count)} 个残留文件`)
+          : (count === 1 ? "确认删除该残留附属文件" : `确认删除已选 ${C.formatCount(count)} 个残留文件`),
+        sub: "若容器目录为只读挂载或插件无写入权限，可取消后点击「清理脚本 (.sh)」在宿主机执行。",
+        bodyHTML,
+        footHTML: `<span style="font-size:12px;color:var(--muted);">共 ${C.formatCount(count)} 个 · 约 ${C.esc(sizeText)}</span>
+          <div class="row-actions">
+            <button type="button" class="btn" id="orDelCancel">取消</button>
+            <button type="button" class="btn btn-danger" id="orDelConfirm">确认永久删除 (${C.formatCount(count)})</button>
+          </div>`,
+        onMount: (_, foot) => {
+          foot.querySelector("#orDelCancel").addEventListener("click", closeModal);
+          foot.querySelector("#orDelConfirm").addEventListener("click", async (ev) => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            try {
+              let totalDeleted = 0;
+              let totalSkipped = 0;
+              let totalFailed = 0;
+              let totalFreed = 0;
+              let permDenied = false;
+              let firstErr = "";
+
+              if (deleteAll) {
+                btn.textContent = "正在清理…";
+                const res = await C.api("./api/orphan-files/delete", {
+                  method: "POST",
+                  body: {
+                    deleteAll: true,
+                    category: f.category,
+                    library: f.library,
+                    q: f.q,
+                    confirm: true,
+                  },
+                });
+                totalDeleted = C.num(res.deletedCount);
+                totalSkipped = C.num(res.skippedCount);
+                totalFailed = C.num(res.failedCount);
+                totalFreed = C.num(res.freedSize);
+                permDenied = Boolean(res.permissionDenied);
+                if (Array.isArray(res.failedDetails) && res.failedDetails.length) {
+                  firstErr = res.failedDetails[0].error || "";
+                }
+                if (totalFailed === 0) f.selected.clear();
+              } else {
+                const ids = targets.map((it) => it.id);
+                const batchSize = 500;
+                for (let i = 0; i < ids.length; i += batchSize) {
+                  const chunk = ids.slice(i, i + batchSize);
+                  btn.textContent = ids.length > batchSize
+                    ? `删除中 (${Math.min(i + chunk.length, ids.length)}/${ids.length})…`
+                    : "删除中…";
+                  const res = await C.api("./api/orphan-files/delete", {
+                    method: "POST",
+                    body: { ids: chunk, confirm: true },
+                  });
+                  const failedSet = new Set((res.failedDetails || []).map((x) => x.id));
+                  chunk.forEach((id) => { if (!failedSet.has(id)) f.selected.delete(id); });
+                  totalDeleted += C.num(res.deletedCount);
+                  totalSkipped += C.num(res.skippedCount);
+                  totalFailed += C.num(res.failedCount);
+                  totalFreed += C.num(res.freedSize);
+                  if (res.permissionDenied) permDenied = true;
+                  if (!firstErr && Array.isArray(res.failedDetails) && res.failedDetails.length) {
+                    firstErr = res.failedDetails[0].error || "";
+                  }
+                }
+              }
+
+              f.permissionWarning = permDenied;
+              closeModal();
+              const parts = [`成功清理 ${totalDeleted} 个`];
+              if (totalFreed > 0) parts.push(`释放 ${C.formatSize(totalFreed)}`);
+              if (totalSkipped > 0) parts.push(`跳过 ${totalSkipped} 个（已存在同名 STRM）`);
+              if (totalFailed > 0) parts.push(`失败 ${totalFailed} 个${firstErr ? `（${firstErr}）` : ""}`);
+              C.toast(parts.join("，"));
+              await loadBootstrap(true);
+              await renderOrphanView();
+            } catch (err) {
+              C.toast(err.message);
+              btn.disabled = false;
+              btn.textContent = `确认永久删除 (${C.formatCount(count)})`;
+            }
+          });
+        },
+      });
+    };
+
+    $("btnReanalyzeOrphan").addEventListener("click", () => triggerSync("orphan"));
+    $("orCatSeg").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => { f.category = btn.dataset.val; f.page = 1; renderOrphanView(); });
+    });
+    $("orLibSel").addEventListener("change", (e) => { f.library = e.target.value; f.page = 1; renderOrphanView(); });
+    let otimer = null;
+    $("orSearch").addEventListener("input", (e) => {
+      clearTimeout(otimer);
+      otimer = setTimeout(() => { f.q = e.target.value.trim(); f.page = 1; renderOrphanView(); }, 300);
+    });
+    if ($("orPrev")) $("orPrev").addEventListener("click", () => { f.page--; renderOrphanView(); });
+    if ($("orNext")) $("orNext").addEventListener("click", () => { f.page++; renderOrphanView(); });
+
+    if ($("orSelectAll")) {
+      $("orSelectAll").addEventListener("change", (e) => {
+        const checked = e.target.checked;
+        items.forEach((it) => {
+          if (checked) f.selected.set(it.id, it);
+          else f.selected.delete(it.id);
+        });
+        $("view").querySelectorAll("input[data-or-chk]").forEach((cb) => { cb.checked = checked; });
+        syncSelectionUI();
+      });
+    }
+    $("view").querySelectorAll("input[data-or-chk]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const id = Number(cb.dataset.orChk);
+        const item = itemById.get(id);
+        if (cb.checked && item) f.selected.set(id, item);
+        else f.selected.delete(id);
+        syncSelectionUI();
+      });
+    });
+    if ($("orClearSel")) {
+      $("orClearSel").addEventListener("click", () => {
+        f.selected.clear();
+        renderOrphanView();
+      });
+    }
+    if ($("orBatchDel")) {
+      $("orBatchDel").addEventListener("click", () => {
+        openOrphanDeleteModal({ targets: Array.from(f.selected.values()), deleteAll: false });
+      });
+    }
+    if ($("orDeleteAll")) {
+      $("orDeleteAll").addEventListener("click", () => {
+        openOrphanDeleteModal({ targets: [], deleteAll: true });
+      });
+    }
+    $("view").querySelectorAll("button[data-or-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = itemById.get(Number(btn.dataset.orDel));
+        if (item) openOrphanDeleteModal({ targets: [item], deleteAll: false });
+      });
+    });
+  }
+
   // ───── 视图 4：连接与维护（内置可编辑插件设置 + 排除媒体库） ─────
 
   async function renderSettingsView() {
@@ -2021,6 +2470,7 @@
     const allLibs = state.libraries || [];
     const excludedSet = new Set(cfg.excludedLibraries || []);
     const scrapeExcludedSet = new Set(cfg.scrapeExcludedLibraries || []);
+    const orphanExcludedSet = new Set(cfg.orphanExcludedLibraries || []);
 
     const connBanner = tc ? (tc.ok
       ? `<div class="callout tone-emerald" style="margin-top:16px;">
@@ -2061,6 +2511,7 @@
 
     const libPillsHTML = renderLibPills(excludedSet, "data-ex-lib");
     const scrapeLibPillsHTML = renderLibPills(scrapeExcludedSet, "data-scrape-ex-lib");
+    const orphanLibPillsHTML = renderLibPills(orphanExcludedSet, "data-orphan-ex-lib");
 
     $("view").innerHTML = `<div class="stack">
       <section class="card">
@@ -2144,6 +2595,20 @@
           </div>
           <div class="lib-picker" id="libPicker">${libPillsHTML}</div>
         </div>
+
+        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:620;font-size:13.5px;">残留文件排除媒体库 <span class="chip ${orphanExcludedSet.size ? "tone-rose" : ""}" id="orphanExCountChip">已排除 ${orphanExcludedSet.size} 个</span></div>
+              <div class="card-sub">点击下方媒体库即可切换排除状态；被排除的媒体库不参与 STRM 残留附属文件（NFO / JSON / 图片）直扫</div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn small" id="btnOrphanExVirtual">一键排除虚拟库</button>
+              <button type="button" class="btn btn-ghost small" id="btnOrphanExClear">清空排除</button>
+            </div>
+          </div>
+          <div class="lib-picker" id="orphanLibPicker">${orphanLibPillsHTML}</div>
+        </div>
       </section>
 
       <div class="settings-grid">
@@ -2164,9 +2629,10 @@
             <div><h2 class="card-title">巡检与缓存维护</h2><p class="card-sub">以下操作仅管理插件本地巡检结果，不会删除真实媒体文件</p></div>
           </div>
           <div class="stack" style="gap:10px;">
-            <button type="button" class="btn btn-primary" id="btnSyncAll">${C.icon("play", 14)}<span>全量极速巡检（刮削 + 重复）</span></button>
+            <button type="button" class="btn btn-primary" id="btnSyncAll">${C.icon("play", 14)}<span>全量极速巡检（刮削 + 重复 + 残留）</span></button>
             <button type="button" class="btn" id="btnSyncScrape">${C.icon("alert", 14)}<span>仅极速直扫刮削异常</span></button>
             <button type="button" class="btn" id="btnSyncDup">${C.icon("copy", 14)}<span>仅极速直扫重复媒体</span></button>
+            <button type="button" class="btn" id="btnSyncOrphan">${C.icon("filex", 14)}<span>仅极速直扫 STRM 残留文件</span></button>
             <button type="button" class="btn btn-danger-soft" id="btnClearCache">${C.icon("trash", 14)}<span>清空本地巡检结果</span></button>
           </div>
         </section>
@@ -2205,6 +2671,7 @@
 
     bindExcludePicker("scrapeLibPicker", "scrapeExCountChip", "btnScrapeExVirtual", "btnScrapeExClear", "data-scrape-ex-lib", "scrapeExLib", scrapeExcludedSet);
     bindExcludePicker("libPicker", "exCountChip", "btnExVirtual", "btnExClear", "data-ex-lib", "exLib", excludedSet);
+    bindExcludePicker("orphanLibPicker", "orphanExCountChip", "btnOrphanExVirtual", "btnOrphanExClear", "data-orphan-ex-lib", "orphanExLib", orphanExcludedSet);
 
     $("btnSaveSettings").addEventListener("click", async (e) => {
       const btn = e.currentTarget;
@@ -2219,6 +2686,7 @@
             deleteConcurrency: Number($("cfgDelConc").value) || 1,
             excludedLibraries: Array.from(excludedSet),
             scrapeExcludedLibraries: Array.from(scrapeExcludedSet),
+            orphanExcludedLibraries: Array.from(orphanExcludedSet),
           },
         });
         C.toast("设置已保存，将在下一次极速直扫时生效");
@@ -2248,6 +2716,7 @@
     $("btnSyncAll").addEventListener("click", () => triggerSync("all"));
     $("btnSyncScrape").addEventListener("click", () => triggerSync("scrape"));
     $("btnSyncDup").addEventListener("click", () => triggerSync("duplicate"));
+    $("btnSyncOrphan").addEventListener("click", () => triggerSync("orphan"));
     $("btnClearCache").addEventListener("click", () => {
       openModal({
         title: "清空本地分析缓存",

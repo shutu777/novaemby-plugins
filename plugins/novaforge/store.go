@@ -103,6 +103,23 @@ func (s *store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_dup_type ON duplicate_media(type)`,
 		`CREATE INDEX IF NOT EXISTS idx_dup_lib ON duplicate_media(library_name)`,
 
+		`CREATE TABLE IF NOT EXISTS orphan_files (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			path TEXT NOT NULL UNIQUE,
+			dir TEXT NOT NULL DEFAULT '',
+			file_name TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT '',
+			ext TEXT NOT NULL DEFAULT '',
+			library_name TEXT NOT NULL DEFAULT '',
+			file_size INTEGER NOT NULL DEFAULT 0,
+			mod_time TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_orphan_cat ON orphan_files(category)`,
+		`CREATE INDEX IF NOT EXISTS idx_orphan_lib ON orphan_files(library_name)`,
+		`CREATE INDEX IF NOT EXISTS idx_orphan_dir ON orphan_files(dir)`,
+
 		`CREATE TABLE IF NOT EXISTS library_snapshot (
 			id INTEGER PRIMARY KEY CHECK (id = 1),
 			movie_count INTEGER NOT NULL DEFAULT 0,
@@ -153,7 +170,7 @@ func (s *store) ClearAll() error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"media_cache", "library_snapshot", "scrape_anomalies", "duplicate_media"} {
+	for _, tbl := range []string{"media_cache", "library_snapshot", "scrape_anomalies", "duplicate_media", "orphan_files"} {
 		if _, err := tx.Exec("DELETE FROM " + tbl); err != nil {
 			return err
 		}
@@ -186,6 +203,9 @@ func (s *store) LoadPrefs() (PluginPrefs, bool, error) {
 	if p.ScrapeExcludedLibraries == nil {
 		p.ScrapeExcludedLibraries = []string{}
 	}
+	if p.OrphanExcludedLibraries == nil {
+		p.OrphanExcludedLibraries = []string{}
+	}
 	return p, true, nil
 }
 
@@ -196,6 +216,9 @@ func (s *store) SavePrefs(p PluginPrefs, updatedAt string) error {
 	}
 	if p.ScrapeExcludedLibraries == nil {
 		p.ScrapeExcludedLibraries = []string{}
+	}
+	if p.OrphanExcludedLibraries == nil {
+		p.OrphanExcludedLibraries = []string{}
 	}
 	b, err := json.Marshal(p)
 	if err != nil {
@@ -334,6 +357,7 @@ func (s *store) CacheStats() (CacheStats, error) {
 	for i := range st.Libraries {
 		st.Libraries[i].AnomalyCount = 0
 		st.Libraries[i].DupGroups = 0
+		st.Libraries[i].OrphanCount = 0
 		libIdx[st.Libraries[i].Name] = i
 	}
 	ensureLib := func(name string) int {
@@ -366,6 +390,18 @@ func (s *store) CacheStats() (CacheStats, error) {
 			var cnt int64
 			if dRows.Scan(&lib, &cnt) == nil {
 				st.Libraries[ensureLib(lib)].DupGroups = cnt
+			}
+		}
+	}
+
+	// 实时补充各库 STRM 残留文件数
+	if oRows, err := s.db.Query(`SELECT CASE WHEN library_name = '' THEN '未分组' ELSE library_name END AS lib, COUNT(*) FROM orphan_files GROUP BY lib`); err == nil {
+		defer oRows.Close()
+		for oRows.Next() {
+			var lib string
+			var cnt int64
+			if oRows.Scan(&lib, &cnt) == nil {
+				st.Libraries[ensureLib(lib)].OrphanCount = cnt
 			}
 		}
 	}
@@ -1171,4 +1207,210 @@ func (s *store) LastModuleTime(module string) string {
 	var ts string
 	_ = s.db.QueryRow(`SELECT finished_at FROM scan_logs WHERE module = ? AND status = 'ok' ORDER BY id DESC LIMIT 1`, module).Scan(&ts)
 	return ts
+}
+
+type orphanFilter struct {
+	Category string // "" / all / nfo / json / image
+	Library  string
+	Search   string
+	Page     int
+	Size     int
+}
+
+func (s *store) replaceOrphanFiles(items []OrphanFile) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM orphan_files`); err != nil {
+		return err
+	}
+	if len(items) > 0 {
+		stmt, err := tx.Prepare(`INSERT OR IGNORE INTO orphan_files
+			(path, dir, file_name, category, ext, library_name, file_size, mod_time, reason, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, it := range items {
+			if _, err := stmt.Exec(it.Path, it.Dir, it.FileName, it.Category, it.Ext, it.LibraryName, it.FileSize, it.ModTime, it.Reason, it.CreatedAt); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *store) OrphanSummary() (OrphanSummary, error) {
+	var sum OrphanSummary
+	err := s.db.QueryRow(`SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN category = 'nfo' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN category = 'json' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN category = 'image' THEN 1 ELSE 0 END), 0),
+		COUNT(DISTINCT dir),
+		COALESCE(SUM(file_size), 0)
+	FROM orphan_files`).Scan(&sum.Total, &sum.NFOCount, &sum.JSONCount, &sum.ImageCount, &sum.DirCount, &sum.TotalBytes)
+	return sum, err
+}
+
+func buildOrphanWhere(f orphanFilter) (string, []any) {
+	var conds []string
+	var args []any
+	switch f.Category {
+	case "nfo", "json", "image":
+		conds = append(conds, "category = ?")
+		args = append(args, f.Category)
+	}
+	if f.Library != "" {
+		conds = append(conds, "library_name = ?")
+		args = append(args, f.Library)
+	}
+	if q := strings.TrimSpace(f.Search); q != "" {
+		like := "%" + q + "%"
+		conds = append(conds, "(file_name LIKE ? OR dir LIKE ? OR path LIKE ?)")
+		args = append(args, like, like, like)
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func (s *store) ListOrphanFiles(f orphanFilter) ([]OrphanFile, int64, int64, error) {
+	if f.Page < 1 {
+		f.Page = 1
+	}
+	if f.Size < 1 || f.Size > 200 {
+		f.Size = 50
+	}
+	where, args := buildOrphanWhere(f)
+
+	var total, totalBytes int64
+	if err := s.db.QueryRow("SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM orphan_files"+where, args...).Scan(&total, &totalBytes); err != nil {
+		return nil, 0, 0, err
+	}
+	if total == 0 {
+		return []OrphanFile{}, 0, 0, nil
+	}
+	pages := int((total + int64(f.Size) - 1) / int64(f.Size))
+	if f.Page > pages {
+		f.Page = pages
+	}
+
+	offset := (f.Page - 1) * f.Size
+	qArgs := append(append([]any{}, args...), f.Size, offset)
+	rows, err := s.db.Query(
+		`SELECT id, path, dir, file_name, category, ext, library_name, file_size, mod_time, reason, created_at
+		FROM orphan_files`+where+` ORDER BY library_name ASC, dir ASC, file_name ASC LIMIT ? OFFSET ?`, qArgs...)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer rows.Close()
+
+	list := make([]OrphanFile, 0)
+	for rows.Next() {
+		var it OrphanFile
+		if err := rows.Scan(&it.ID, &it.Path, &it.Dir, &it.FileName, &it.Category, &it.Ext, &it.LibraryName, &it.FileSize, &it.ModTime, &it.Reason, &it.CreatedAt); err != nil {
+			return nil, 0, 0, err
+		}
+		list = append(list, it)
+	}
+	return list, total, totalBytes, nil
+}
+
+func (s *store) CollectOrphanFiles(f orphanFilter, limit int) ([]OrphanFile, error) {
+	where, args := buildOrphanWhere(f)
+	q := `SELECT id, path, dir, file_name, category, ext, library_name, file_size, mod_time, reason, created_at
+		FROM orphan_files` + where + ` ORDER BY library_name ASC, dir ASC, file_name ASC`
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := make([]OrphanFile, 0)
+	for rows.Next() {
+		var it OrphanFile
+		if err := rows.Scan(&it.ID, &it.Path, &it.Dir, &it.FileName, &it.Category, &it.Ext, &it.LibraryName, &it.FileSize, &it.ModTime, &it.Reason, &it.CreatedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, it)
+	}
+	return list, nil
+}
+
+// FilterExistingOrphans 安全白名单校验：仅返回当前 orphan_files 表中存在的记录，杜绝客户端伪造任意路径删除。
+func (s *store) FilterExistingOrphans(ids []int64) ([]OrphanFile, error) {
+	if len(ids) == 0 {
+		return []OrphanFile{}, nil
+	}
+	out := make([]OrphanFile, 0, len(ids))
+	const chunk = 400
+	for i := 0; i < len(ids); i += chunk {
+		end := i + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[i:end]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, len(batch))
+		for j, id := range batch {
+			args[j] = id
+		}
+		rows, err := s.db.Query(
+			`SELECT id, path, dir, file_name, category, ext, library_name, file_size, mod_time, reason, created_at
+			FROM orphan_files WHERE id IN (`+ph+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var it OrphanFile
+			if err := rows.Scan(&it.ID, &it.Path, &it.Dir, &it.FileName, &it.Category, &it.Ext, &it.LibraryName, &it.FileSize, &it.ModTime, &it.Reason, &it.CreatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, it)
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func (s *store) RemoveOrphanIDs(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	const chunk = 400
+	for i := 0; i < len(ids); i += chunk {
+		end := i + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[i:end]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, len(batch))
+		for j, id := range batch {
+			args[j] = id
+		}
+		if _, err := tx.Exec(`DELETE FROM orphan_files WHERE id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

@@ -315,7 +315,7 @@ func (m hostMediaItem) effectiveSize() int64 {
 }
 
 func (m hostMediaItem) toMediaItem(libraryID, libraryName, cachedAt string) MediaItem {
-	_, hasPrimary := m.ImageTags["Primary"]
+	hasPrimary := strings.TrimSpace(m.ImageTags["Primary"]) != ""
 	providers := m.ProviderIDs
 	if providers == nil {
 		providers = map[string]string{}
@@ -358,7 +358,14 @@ func (c *novaClient) StreamItems(ctx context.Context, parentID, itemTypes string
 		q.Set("StartIndex", fmt.Sprintf("%d", startIndex))
 		q.Set("Limit", fmt.Sprintf("%d", defaultPageSize))
 		q.Set("Recursive", "true")
-		q.Set("Fields", "Path,ProviderIds,ImageTags,ParentIndexNumber,IndexNumber,SeriesId,SeriesName,DateLastSaved")
+		if startIndex > 0 {
+			q.Set("EnableTotalRecordCount", "false")
+		}
+		if strings.Contains(itemTypes, "Episode") || itemTypes == "" {
+			q.Set("Fields", "Path,ProviderIds,ImageTags,ParentIndexNumber,IndexNumber,SeriesId,SeriesName,DateLastSaved")
+		} else {
+			q.Set("Fields", "Path,ProviderIds,ImageTags,DateLastSaved")
+		}
 		if itemTypes != "" {
 			q.Set("IncludeItemTypes", itemTypes)
 		}

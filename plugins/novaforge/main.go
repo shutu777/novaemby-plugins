@@ -63,6 +63,7 @@ func (a *application) effectivePrefs() PluginPrefs {
 		DeleteConcurrency:       conc,
 		ExcludedLibraries:       []string{},
 		ScrapeExcludedLibraries: []string{},
+		OrphanExcludedLibraries: []string{},
 	}
 	if a.store != nil {
 		if saved, ok, err := a.store.LoadPrefs(); err == nil && ok {
@@ -79,6 +80,9 @@ func (a *application) effectivePrefs() PluginPrefs {
 			}
 			if saved.ScrapeExcludedLibraries != nil {
 				def.ScrapeExcludedLibraries = saved.ScrapeExcludedLibraries
+			}
+			if saved.OrphanExcludedLibraries != nil {
+				def.OrphanExcludedLibraries = saved.OrphanExcludedLibraries
 			}
 		}
 	}
@@ -106,6 +110,16 @@ func (a *application) excludedLibrariesSet() map[string]bool {
 func (a *application) scrapeExcludedLibrariesSet() map[string]bool {
 	out := map[string]bool{}
 	for _, name := range a.effectivePrefs().ScrapeExcludedLibraries {
+		if n := strings.TrimSpace(name); n != "" {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+func (a *application) orphanExcludedLibrariesSet() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range a.effectivePrefs().OrphanExcludedLibraries {
 		if n := strings.TrimSpace(name); n != "" {
 			out[n] = true
 		}

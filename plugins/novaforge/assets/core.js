@@ -24,6 +24,8 @@
     sparkles: '<path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/>',
     activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    filex: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9.5" y1="12.5" x2="14.5" y2="17.5"/><line x1="14.5" y1="12.5" x2="9.5" y2="17.5"/>',
+    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
   };
 
   const THEME_ICONS = {
@@ -98,7 +100,7 @@
 
   function posterURL(id, width) {
     if (!id) return "";
-    return `/emby/Items/${encodeURIComponent(id)}/Images/Primary?maxWidth=${width || 320}&quality=85`;
+    return `/emby/Items/${encodeURIComponent(id)}/Images/Primary?maxWidth=${width || 320}&quality=85&EnableImageEnhancers=false`;
   }
 
   function thumbArt(id, title, hasPoster) {
