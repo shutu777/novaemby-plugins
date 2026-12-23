@@ -5,10 +5,24 @@
     {
       "id": "novaforge",
       "name": "NovaForge",
-      "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测（缺失封面、缺失 TMDB/IMDB 外部 ID）、单条与批量自动补封面、重复媒体检测（电影同库/跨库 TMDB 去重、剧集同剧同季同集及多集合并精准识别，支持单/双版本库模式）与智能保留最大版本的预览清理、以及 0.17.75+ 探测失败明细巡检（支持 STRM/本地文件筛选、当前/历史切换、CSV 导出与历史保留天数设置）；基于宿主回环接口与本地 SQLite 缓存运行，全路由管理员鉴权与防 SSRF/CSRF 加固。",
+      "description": "面向 NovaEmby 的媒体库质量巡检与治理插件：支持刮削异常检测与补封面、重复媒体查重与智能清理、0.17.75+ 探测失败明细巡检，以及 STRM 目录残留附属文件检测与清理（精准识别洗版遗留的无对应 .strm 的 NFO / MediaInfo JSON / 缩略图与封面垃圾，支持安全白名单直删与宿主机 .sh 脚本 / CSV 导出）；全面对齐 NovaEmby 0.18.5 规范与 0.18.1+ SDK 排队保护。",
       "author": "殊途",
       "homepage": "https://github.com/shutu777/novaemby-plugins",
       "versions": [
+        {
+          "version": "1.3.0",
+          "protocol": 1,
+          "minServerVersion": "0.17.73",
+          "platforms": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "url": "https://github.com/shutu777/novaemby-plugins/releases/download/novaforge-v1.3.0/novaforge-1.3.0.zip",
+          "sha256": "66de4b61fcb306fdf25d4fdb0306ceeb764c407a51360d2477075af889e7ed56",
+          "size": 8907336,
+          "changelog": "## v1.3.0\n\n### 新增：STRM 目录残留附属文件检测与清理（「残留文件」Tab）\n\n- **精准识别洗版遗留垃圾**：新增独立导航页 **「残留文件」**（`/novaforge/orphans`），极速直扫容器挂载的 STRM 媒体库目录，精准检出洗版或删片后没有对应 `.strm` / 视频主文件的孤立 `.nfo`、`*-mediainfo.json` / `.json` 以及 `*-thumb.jpg` / 封面图片（包括尾部带 `-` 导致的 `-.nfo`、`--mediainfo.json`、`--thumb.jpg` 等典型残留）。\n- **零误报安全防护**：严格保留 `tvshow.nfo`、`season.nfo`、`movie.nfo`、`poster.jpg`、`fanart.jpg`、`clearlogo.png`、`season01-poster.jpg`、`season-all-*` 及目录名前缀图等目录级合法元数据与海报；自动跳过 `BDMV`、`VIDEO_TS`、`.actors`、`extrafanart`、`metadata`、`Subs`、`*.trickplay` 等特殊子目录与非视频媒体库，且支持多段电影（`cd1`/`part1`）及嵌套媒体库路径去重归属。\n- **多重安全清理与脚本导出**：支持单条删除、跨页多选批量删除与按当前筛选一键清理；删除前强制执行管理员鉴权 + `confirm: true` + SQLite 白名单 ID 校验 + 宿主媒体库根路径范围校验 + 常规文件校验 + 实时目录复核（扫描后若新出现同名 `.strm` 自动跳过），并绝不删除任何 `.strm` 或视频文件。若插件进程以 `nobody` 运行或目录为只读挂载导致权限不足，支持一键导出 CSV 明细与 POSIX 安全清理脚本（`.sh`）在宿主机 / NAS 执行。\n- **总览与设置全面联动**：总览健康驾驶舱与媒体库健康矩阵接入残留文件统计与一键跳转；「连接与维护」支持配置「残留文件排除媒体库」与单独触发「仅极速直扫 STRM 残留文件」；「全量巡检」同步纳入残留文件直扫。\n\n### 优化：对齐 NovaEmby 0.17.94 – 0.18.5 最新规范\n\n- **0.17.94 宽容命名与内联花絮过滤**：剧集本地直扫自动忽略 `-trailer`/`-sample`/`-featurette` 等内联预告与花絮，避免误报重复单集；重复单集解析新增兼容带剧名前缀季目录、`1x01`/`1x01-02`、`Episode N` 与日期集 `YYYY-MM-DD`。\n- **0.17.97/0.17.98 纯净原图加载**：刮削异常页面海报缩略图请求附带 `EnableImageEnhancers=false`，避免触发服务端海报加标开销；修复空字符串 `ImageTags.Primary` 的封面判定边界。\n- **0.18.1+ SDK 排队保护**：随最新 `sdk`（64 上限 HTTP 排队与 `$/cancel` 提前取消保护）一并编译发布。\n\n### 优化：全量巡检极速提速与 CD2 / SA 深度适配\n\n- **彻底消除软链穿透 CD2 FUSE 阻塞**：本地剧集直扫与残留文件直扫移除对软链接的 `os.Stat()` 调用以及非 STRM 文件的逐文件 `d.Info()`，避免 SA / Symedia 软链穿透到 CD2 触发海量网盘请求（45 万+ 文件直扫从数分钟降至数秒），并跳过 `.actors`/`extrafanart`/`metadata`/`*.trickplay`/`Subs` 等非视频目录。\n- **兼容 SA / Symedia 目录标签**：`tmdbTagRe` 扩展支持 `[tmdbid=xxx]`、`{tmdbid-xxx}`、`{tmdb_xxx}` 等标签格式，避免反查阶段退化为慢速全文搜索。\n- **全量巡检零重复查剧 + 4 并发反查**：刮削阶段缓存 `Series` 路径与 TMDB 内存索引，重复剧集反查 O(1) 命中 `SeriesID` 并改为 4 并发执行；分页后续页附带 `EnableTotalRecordCount=false` 省去多余 `COUNT(*)`；各阶段接入实时进度回报并在巡检日志中输出分阶段耗时明细（刮削 / 查重 / 残留）。",
+          "releasedAt": 1797995640
+        },
         {
           "version": "1.2.3",
           "protocol": 1,
